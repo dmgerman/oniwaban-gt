@@ -347,10 +347,12 @@ replace; the \"s\" interactive code reads from C, which they can't."
 (defun oniwaban-gt-test--read-from-minibuffer (&rest _)
   "Stand-in for `read-from-minibuffer' in batch tests.
 Runs `minibuffer-setup-hook' in a temporary buffer, as a minibuffer
-would, and returns the text it leaves there."
+would, and returns the text it leaves there, after running
+`minibuffer-exit-hook'."
   (with-temp-buffer
     (run-hooks 'minibuffer-setup-hook)
-    (buffer-string)))
+    (prog1 (buffer-substring-no-properties (point-min) (point-max))
+      (run-hooks 'minibuffer-exit-hook))))
 
 (defmacro oniwaban-gt-test-with-voice (&rest body)
   "Run BODY with oniwaban on, the test whitelist and an empty history.
@@ -358,6 +360,8 @@ Prompts answer with the text typed into them; *oniwaban log* is killed
 afterwards."
   (declare (indent 0))
   `(let ((earwig-extra-commands nil)
+         (oniwaban-gt--prompt-listen-function #'ignore)
+         (unread-command-events nil)
          (oniwaban-gt-commands oniwaban-gt-test-run-commands)
          (oniwaban-gt-history nil)
          (oniwaban-gt-test--calls nil))
@@ -833,6 +837,189 @@ Restores earwig's settings and drops a question left pending."
     (oniwaban-gt-test--ask)
     (oniwaban-gt-answer-yes)
     (should-not (boundp 'earwig-indicator-texts))))
+
+;;;; Voice in prompts
+
+(defmacro oniwaban-gt-test-with-prompt (&rest body)
+  "Run BODY in a buffer standing in for an oniwaban prompt.
+oniwaban is on, listening is counted, and the prompt is closed after."
+  (declare (indent 0))
+  `(let ((earwig-extra-commands '(("keep me" ignore "keep me")))
+         (earwig-cancel-words '("cancel"))
+         (unread-command-events nil)
+         (oniwaban-gt-test--listened 0)
+         (oniwaban-gt--prompt-listen-function (lambda () (cl-incf oniwaban-gt-test--listened)))
+         (oniwaban-gt-commands nil))
+     (oniwaban-gt-test-with-log
+       (unwind-protect
+           (progn
+             (oniwaban-gt-mode 1)
+             (with-temp-buffer
+               (let ((oniwaban-gt--in-command t))
+                 (run-hooks 'minibuffer-setup-hook))
+               (unwind-protect (progn ,@body)
+                 (run-hooks 'minibuffer-exit-hook))))
+         (oniwaban-gt-mode -1)))))
+
+(ert-deftest oniwaban-gt-test-prompt-starts-and-ends ()
+  (let ((earwig-indicator-texts '((command . " mic cmd "))))
+    (oniwaban-gt-test-with-prompt
+      (should oniwaban-gt--prompt)
+      (should oniwaban-gt--prompt-buffer-p)
+      (should oniwaban-gt-prompt-mode)
+      (should (= oniwaban-gt-test--listened 1))
+      (should (null earwig-cancel-words))
+      (should (equal (alist-get 'command earwig-indicator-texts)
+                     (alist-get 'prompt oniwaban-gt-indicator-texts)))
+      (should (> (length earwig-extra-commands) 3))
+      (run-hooks 'minibuffer-exit-hook)
+      (should-not oniwaban-gt--prompt)
+      (should-not oniwaban-gt--prompt-buffer-p)
+      (should-not oniwaban-gt-prompt-mode)
+      (should (equal earwig-cancel-words '("cancel")))
+      (should (equal earwig-indicator-texts '((command . " mic cmd "))))
+      (should (equal earwig-extra-commands
+                     (list oniwaban-gt--earwig-entry '("keep me" ignore "keep me")))))))
+
+(ert-deftest oniwaban-gt-test-prompt-only-while-reading-arguments ()
+  (let ((earwig-extra-commands nil)
+        (oniwaban-gt-commands nil)
+        (oniwaban-gt--prompt-listen-function #'ignore))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-mode 1)
+          (with-temp-buffer
+            (run-hooks 'minibuffer-setup-hook)
+            (should-not oniwaban-gt--prompt)))
+      (oniwaban-gt-mode -1))))
+
+(ert-deftest oniwaban-gt-test-prompt-commands-queue-events ()
+  (oniwaban-gt-test-with-prompt
+    (dolist (case '(("next" oniwaban-next nil) ("cancel" oniwaban-cancel nil)
+                    ("down" oniwaban-down nil) ("page down" oniwaban-page-down nil)
+                    ("pick three" oniwaban-pick 3) ("plus two" oniwaban-plus 2)
+                    ("minus 4" oniwaban-minus 4) ("as typed" oniwaban-as-typed nil)
+                    ("delete word" oniwaban-delete-word nil) ("help" oniwaban-help nil)))
+      (setq unread-command-events nil)
+      (earwig-run-command (car case))
+      (should (equal unread-command-events (list (nth 1 case))))
+      (should (equal oniwaban-gt--prompt-arg (nth 2 case))))))
+
+(ert-deftest oniwaban-gt-test-prompt-events-are-bound ()
+  (dolist (action oniwaban-gt--prompt-actions)
+    (should (eq (lookup-key oniwaban-gt-prompt-mode-map
+                            (vector (oniwaban-gt--prompt-event (car action))))
+                #'oniwaban-gt--prompt-dispatch))))
+
+(defun oniwaban-gt-test--dispatch (name)
+  "Run the prompt command NAME as its event would."
+  (let ((last-input-event (oniwaban-gt--prompt-event name)))
+    (oniwaban-gt--prompt-dispatch)))
+
+(ert-deftest oniwaban-gt-test-prompt-dispatch-without-vertico ()
+  (oniwaban-gt-test-with-prompt
+    (insert "budget report")
+    (oniwaban-gt-test--dispatch 'delete-word)
+    (should (equal (buffer-string) "budget "))
+    (oniwaban-gt-test--dispatch 'clear)
+    (should (equal (buffer-string) ""))
+    (oniwaban-gt-test--dispatch 'first)
+    (should (member "\"first\" does nothing in this prompt" (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-prompt-dispatch-with-vertico ()
+  (oniwaban-gt-test-with-prompt
+    (let ((calls nil))
+      (cl-letf (((symbol-function 'vertico-next) (lambda (&optional n) (push (list 'next n) calls)))
+                ((symbol-function 'vertico-exit) (lambda (&rest _) (interactive) (push '(exit) calls))))
+        (setq-local vertico--input t)
+        (setq oniwaban-gt--prompt-arg 3)
+        (oniwaban-gt-test--dispatch 'plus)
+        (oniwaban-gt-test--dispatch 'next)
+        (should (equal calls '((exit) (next 3))))))))
+
+(ert-deftest oniwaban-gt-test-prompt-pick-queues-vertico-insert ()
+  (oniwaban-gt-test-with-prompt
+    (let ((prefix-arg nil))
+      (cl-letf (((symbol-function 'vertico-insert) #'ignore))
+        (setq-local vertico--input t)
+        (setq oniwaban-gt--prompt-arg 3)
+        (oniwaban-gt-test--dispatch 'pick)
+        (should (equal prefix-arg 3))
+        (should (equal unread-command-events '(oniwaban-pick-insert)))
+        (should (eq (lookup-key oniwaban-gt-prompt-mode-map [oniwaban-pick-insert])
+                    'vertico-insert))))))
+
+(ert-deftest oniwaban-gt-test-prompt-number-needed ()
+  (oniwaban-gt-test-with-prompt
+    (setq oniwaban-gt--prompt-arg nil)
+    (oniwaban-gt-test--dispatch 'plus)
+    (should (member "\"plus\" needs a number" (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-prompt-dictation-is-cleaned ()
+  (oniwaban-gt-test-with-prompt
+    (should (equal (earwig-fit-to-context "Budget Report." (current-buffer) (point))
+                   "budget report"))
+    (insert "budget")
+    (should (equal (earwig-fit-to-context "Report." (current-buffer) (point))
+                   " report")))
+  ;; Not in a prompt: earwig's own fitting
+  (with-temp-buffer
+    (should (equal (earwig-fit-to-context "Budget report." (current-buffer) (point))
+                   "Budget report."))))
+
+(ert-deftest oniwaban-gt-test-prompt-timeout-cancels ()
+  (oniwaban-gt-test-with-prompt
+    (cl-letf (((symbol-function 'ding) #'ignore))
+      (oniwaban-gt--prompt-timeout))
+    (should oniwaban-gt--prompt-timed-out)
+    (should (equal unread-command-events '(oniwaban-cancel)))
+    (setq oniwaban-gt--prompt-timed-out nil)))
+
+(ert-deftest oniwaban-gt-test-prompt-activity-restarts-the-timeout ()
+  (oniwaban-gt-test-with-prompt
+    (let ((timer (plist-get oniwaban-gt--prompt :timer)))
+      (insert "a")
+      (should-not (eq (plist-get oniwaban-gt--prompt :timer) timer))
+      (should-not (memq timer timer-list)))))
+
+(defun oniwaban-gt-test--quit-in-prompt (_x)
+  "A command whose prompt times out."
+  (interactive (progn (setq oniwaban-gt--prompt-timed-out t) (signal 'quit nil)))
+  nil)
+
+(ert-deftest oniwaban-gt-test-prompt-timeout-is-recorded ()
+  (oniwaban-gt-test-with-voice
+    (let ((oniwaban-gt-commands '((oniwaban-gt-test--quit-in-prompt :say ("quit") :confirm nil))))
+      (earwig-run-command "run quit")
+      (should (eq (plist-get (car oniwaban-gt-history) :outcome) 'timeout))
+      (should-not oniwaban-gt--prompt-timed-out))))
+
+(ert-deftest oniwaban-gt-test-prompt-single-candidate-is-accepted ()
+  (oniwaban-gt-test-with-prompt
+    (let ((completion-styles '(basic))
+          (minibuffer-completion-table '("alpha" "beta"))
+          (minibuffer-completion-predicate nil))
+      (should (oniwaban-gt--single-candidate-p "al"))
+      (should-not (oniwaban-gt--single-candidate-p ""))
+      (insert "al")
+      (oniwaban-gt--prompt-accept-single (current-buffer))
+      (should (equal unread-command-events '(oniwaban-next)))
+      (setq unread-command-events nil)
+      (erase-buffer)
+      (oniwaban-gt--prompt-accept-single (current-buffer))
+      (should-not unread-command-events))))
+
+(defun oniwaban-gt-test--recursive (value)
+  "Record VALUE, the value of `enable-recursive-minibuffers' while reading."
+  (interactive (list enable-recursive-minibuffers))
+  (push (list 'recursive value) oniwaban-gt-test--calls))
+
+(ert-deftest oniwaban-gt-test-no-nested-minibuffers ()
+  (oniwaban-gt-test-with-voice
+    (let ((enable-recursive-minibuffers t)
+          (oniwaban-gt-commands '((oniwaban-gt-test--recursive :say ("recursive") :confirm nil))))
+      (earwig-run-command "run recursive")
+      (should (equal oniwaban-gt-test--calls '((recursive nil)))))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

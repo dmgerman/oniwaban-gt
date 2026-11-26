@@ -159,7 +159,7 @@ minibuffers.
 | okay up          | previous candidate                                 | C-p       | =vertico-previous=           |
 | okay plus N      | move down N candidates                             | C-u N C-n | =vertico-next= with N        |
 | okay minus N     | move up N candidates                               | C-u N C-p | =vertico-previous= with N    |
-| okay pick N      | select candidate N; does not submit                | M-N       | =vertico-indexed= selection  |
+| okay pick N      | put candidate N in the input; does not submit      | C-u N TAB | =vertico-insert= with N      |
 | okay first       | first candidate                                    | M-<       | =vertico-first=              |
 | okay last        | last candidate                                     | M->       | =vertico-last=               |
 | okay page down   | next page of candidates                            | C-v       | =vertico-scroll-up=          |
@@ -181,6 +181,28 @@ proof of concept.
 
 "okay cancel" reaches oniwaban only if earwig does not drop it first, so
 =earwig-cancel-words= is emptied while oniwaban listens.
+
+As built (bead emacs-54f.2.7):
+
+- Listening in a prompt is a streaming dictation into the minibuffer,
+  started like the question's recording; without streaming dictation
+  (sox), oniwaban does not listen in prompts and keys answer.
+- Dictation is cleaned by an around advice on earwig's public
+  =earwig-fit-to-context=, which earwig calls for every piece of
+  dictation it inserts.
+- Each prompt command queues an input event bound in the prompt's own
+  keymap (=oniwaban-gt-prompt-mode=), so it runs through the command
+  loop as a key would and vertico updates its display.  In a prompt
+  without vertico, the commands without a non-vertico equivalent do
+  nothing.
+- "okay pick N" is =C-u N TAB= with =vertico-indexed-mode=: it puts
+  candidate N into the input (no vertico internals are used); "okay
+  next" then submits it.
+- The timeout is restarted by anything that happens in the prompt.
+- When the prompt closes, the dictation is stopped; earwig still
+  transcribes what was recorded after the last command, normally
+  silence.  To watch in the user's test: text arriving in the next
+  prompt.
 
 ** Confirmation
 
@@ -338,7 +360,8 @@ the text goes, so this needs advice on =earwig--corrections=.
 - oniwaban depends on earwig internals: =earwig--run-step= (advised, to
   end a chain after an oniwaban command), =earwig--toggle-recording= (start
   listening), =earwig--corrections= (corrections per target),
-  =earwig--record-target= (where the text goes), =earwig--record-process=
+  =earwig--stream-p= (whether dictation streams), =earwig--record-target=
+(where the text goes), =earwig--record-process=
 and =earwig--record-transcribing-p= (whether earwig is busy), and emptying
   =earwig-cancel-words= while oniwaban listens.  An earwig update may break
   them; accepted.

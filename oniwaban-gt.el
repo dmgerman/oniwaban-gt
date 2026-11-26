@@ -467,6 +467,15 @@ The timeout is not restarted."
 
 ;;;; Running a command
 
+(defvar oniwaban-gt--in-command nil
+  "Non-nil while oniwaban reads the arguments of a command.
+`with-input' when words said after the command's name were typed into
+its first prompt.  Prompts opened meanwhile are oniwaban's: oniwaban
+listens in them.")
+
+(defvar oniwaban-gt--prompt-timed-out nil
+  "Non-nil when the last oniwaban prompt was closed by its timeout.")
+
 (defcustom oniwaban-gt-fallback-to-mx t
   "Non-nil to offer the whitelist when what was said names no command.
 oniwaban then opens a prompt over the whitelist, with the words typed
@@ -493,7 +502,9 @@ the first time it is called, so no other call of COMMAND is affected."
                 `((name . ,name)))
     (unwind-protect
         (let ((current-prefix-arg prefix)
-              (this-command command))
+              (this-command command)
+              (oniwaban-gt--in-command (if input 'with-input t))
+              (enable-recursive-minibuffers nil))
           (minibuffer-with-setup-hook (lambda () (when input (insert input)))
             (call-interactively command)))
       (advice-remove command name))))
@@ -595,8 +606,11 @@ otherwise it is run only once confirmed."
                                    (oniwaban-gt--confirm command args prefix)
                                  (oniwaban-gt--run-now command args prefix))))
         (quit
-         (oniwaban-gt--record command nil prefix 'cancelled)
-         (oniwaban-gt--message "%s cancelled" command)))))))
+         (let ((outcome (if oniwaban-gt--prompt-timed-out 'timeout 'cancelled)))
+           (setq oniwaban-gt--prompt-timed-out nil)
+           (oniwaban-gt--record command nil prefix outcome)
+           (oniwaban-gt--message "%s %s" command
+                                 (if (eq outcome 'timeout) "timed out" "cancelled")))))))))
 
 (defun oniwaban-gt-run (text)
   "Run the whitelisted command that TEXT names.
@@ -637,9 +651,263 @@ annotated with its command."
           (list :annotation-function
                 (lambda (choice)
                   (format "  %s" (cadr (assoc choice choices))))))
-         (choice (minibuffer-with-setup-hook (lambda () (when input (insert input)))
-                   (completing-read "oniwaban run: " choices nil t))))
+         (choice (let ((oniwaban-gt--in-command (if input 'with-input t))
+                       (enable-recursive-minibuffers nil))
+                   (minibuffer-with-setup-hook (lambda () (when input (insert input)))
+                     (completing-read "oniwaban run: " choices nil t)))))
     (oniwaban-gt--invoke (cdr (assoc choice choices)) nil nil)))
+
+;;;; Voice in prompts
+
+(defvar oniwaban-gt--prompt nil
+  "The oniwaban prompt that is open, a plist, or nil.
+:buffer the minibuffer, :timer the timeout, :entries the entries added
+to `earwig-extra-commands', :saved earwig's cancel words and indicator
+texts, and whether `vertico-indexed-mode' was on.")
+
+(defvar-local oniwaban-gt--prompt-buffer-p nil
+  "Non-nil in a minibuffer oniwaban listens in.")
+
+(defvar oniwaban-gt--prompt-arg nil
+  "The number said with the last prompt command, as in \"pick three\".")
+
+(defvar oniwaban-gt--prompt-listen-function #'oniwaban-gt--prompt-listen
+  "Function that starts listening in the open oniwaban prompt.
+The tests replace it, to run without a microphone.")
+
+(defconst oniwaban-gt--prompt-actions
+  '((next        "next"                       vertico-exit          exit-minibuffer)
+    (cancel      "cancel"                     abort-recursive-edit  abort-recursive-edit)
+    (down        "down"                       vertico-next          next-line-or-history-element)
+    (up          "up"                         vertico-previous      previous-line-or-history-element)
+    (plus        "\\(?:plus\\|\\+\\) ?\\(.+\\)"  vertico-next          next-line-or-history-element number)
+    (minus       "\\(?:minus\\|-\\) ?\\(.+\\)"   vertico-previous      previous-line-or-history-element number)
+    (pick        "pick \\(.+\\)"              oniwaban-gt--vertico-pick nil number)
+    (first       "first"                      vertico-first         nil)
+    (last        "last"                       vertico-last          nil)
+    (page-down   "page down"                  vertico-scroll-up     nil)
+    (page-up     "page up"                    vertico-scroll-down   nil)
+    (as-typed    "as typed"                   vertico-exit-input    exit-minibuffer)
+    (complete    "complete"                   vertico-insert        minibuffer-complete)
+    (previous    "previous"                   previous-history-element previous-history-element number-1)
+    (clear       "clear"                      delete-minibuffer-contents delete-minibuffer-contents)
+    (delete-word "delete word"                backward-kill-word    backward-kill-word number-1)
+    (parent      "parent"                     vertico-directory-up  nil)
+    (help        "help"                       oniwaban-gt-prompt-help oniwaban-gt-prompt-help))
+  "The prompt commands, said after \"okay\" in an oniwaban prompt.
+Each is (NAME PATTERN VERTICO OTHER ARG): PATTERN is what is said,
+VERTICO the function run in a vertico prompt, OTHER the one run in
+another prompt, or nil for none.  ARG is `number' when PATTERN says a
+number to pass on, `number-1' to pass 1.")
+
+(defun oniwaban-gt--prompt-event (name)
+  "Return the input event of the prompt command NAME."
+  (intern (format "oniwaban-%s" name)))
+
+(declare-function vertico-insert "ext:vertico" ())
+
+(defvar oniwaban-gt-prompt-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [oniwaban-pick-insert] #'vertico-insert)
+    (dolist (action oniwaban-gt--prompt-actions map)
+      (define-key map (vector (oniwaban-gt--prompt-event (car action)))
+                  #'oniwaban-gt--prompt-dispatch)))
+  "Keymap of an oniwaban prompt: the events of the prompt commands.")
+
+(define-minor-mode oniwaban-gt-prompt-mode
+  "Minor mode of a minibuffer oniwaban listens in.
+Its keymap runs the prompt commands said after \"okay\"."
+  :lighter nil)
+
+(defun oniwaban-gt--prompt-entries ()
+  "Return the `earwig-extra-commands' entries of the prompt commands.
+Each queues the input event of its command, so that the command runs
+in the minibuffer as a key would, and the completion UI updates."
+  (mapcar (lambda (action)
+            (let ((name (car action)))
+              (list (nth 1 action)
+                    (lambda (&optional said)
+                      (oniwaban-gt--prompt-queue name said))
+                    (format "%s  (oniwaban prompt)"
+                            (replace-regexp-in-string "\\\\[()?:|]\\|\\\\(\\?:" "" (nth 1 action))))))
+          oniwaban-gt--prompt-actions))
+
+(defun oniwaban-gt--prompt-queue (name &optional said)
+  "Queue the input event of the prompt command NAME.
+SAID is the number said with it, as words or digits, if any."
+  (setq oniwaban-gt--prompt-arg (and said (earwig-parse-number said t t)))
+  (setq unread-command-events
+        (append unread-command-events (list (oniwaban-gt--prompt-event name)))))
+
+(defun oniwaban-gt--prompt-dispatch ()
+  "Run the prompt command of the last input event."
+  (interactive)
+  (let* ((name (intern (string-remove-prefix "oniwaban-" (symbol-name last-input-event))))
+         (action (assq name oniwaban-gt--prompt-actions))
+         (vertico (and (bound-and-true-p vertico--input) (fboundp (nth 2 action))))
+         (function (if vertico (nth 2 action) (nth 3 action)))
+         (arg (pcase (nth 4 action)
+                ('number oniwaban-gt--prompt-arg)
+                ('number-1 1))))
+    (cond
+     ((null function)
+      (oniwaban-gt--message "\"%s\" does nothing in this prompt" name))
+     ((and (eq (nth 4 action) 'number) (null arg))
+      (oniwaban-gt--message "\"%s\" needs a number" name))
+     (t
+      (setq this-command function)
+      (if arg (funcall function arg) (call-interactively function))))))
+
+(defun oniwaban-gt--vertico-pick (n)
+  "Put the candidate numbered N by `vertico-indexed-mode' into the input.
+This is \\[universal-argument] N \\[vertico-insert]: the next command, queued
+here, is `vertico-insert' with the prefix argument N, which
+`vertico-indexed-mode' reads as the number of a candidate."
+  (setq prefix-arg n)
+  (setq unread-command-events
+        (append unread-command-events (list 'oniwaban-pick-insert))))
+
+(defun oniwaban-gt-prompt-help ()
+  "Show the prompt commands of an oniwaban prompt."
+  (interactive)
+  (with-help-window "*oniwaban help*"
+    (princ "In an oniwaban prompt, plain speech is typed in, without
+punctuation and in lower case.  Say \"okay\", pause, and then:\n\n")
+    (dolist (action oniwaban-gt--prompt-actions)
+      (princ (format "  okay %s\n"
+                     (pcase (car action)
+                       ('plus "plus N") ('minus "minus N") ('pick "pick N")
+                       (_ (replace-regexp-in-string "-" " " (symbol-name (car action))))))))))
+
+(defun oniwaban-gt--prompt-setup ()
+  "Start an oniwaban prompt in this minibuffer, if it is one.
+For `minibuffer-setup-hook': only while oniwaban reads a command's
+arguments, and not when a prompt is already open."
+  (when (and oniwaban-gt--in-command (not oniwaban-gt--prompt))
+    (oniwaban-gt--prompt-start (eq oniwaban-gt--in-command 'with-input))
+    ;; Only the first prompt gets the words said after the name
+    (setq oniwaban-gt--in-command t)))
+
+(defun oniwaban-gt--prompt-start (with-input)
+  "Make this minibuffer an oniwaban prompt, and listen in it.
+WITH-INPUT is non-nil when words said after the command's name were
+typed in; when completion leaves only one candidate for them, it is
+accepted."
+  (let ((entries (oniwaban-gt--prompt-entries)))
+    (setq oniwaban-gt--prompt
+          (list :buffer (current-buffer)
+                :entries entries
+                :saved (list earwig-cancel-words
+                             (oniwaban-gt--indicator 'prompt)
+                             (bound-and-true-p vertico-indexed-mode))
+                :timer (run-at-time oniwaban-gt-timeout nil #'oniwaban-gt--prompt-timeout))
+          oniwaban-gt--prompt-timed-out nil
+          oniwaban-gt--prompt-buffer-p t
+          ;; "okay cancel" must reach the prompt, not make earwig drop it
+          earwig-cancel-words nil
+          earwig-extra-commands (append entries earwig-extra-commands))
+    (when (fboundp 'vertico-indexed-mode)
+      (vertico-indexed-mode 1))
+    (oniwaban-gt-prompt-mode 1)
+    (add-hook 'minibuffer-exit-hook #'oniwaban-gt--prompt-end nil t)
+    (add-hook 'post-command-hook #'oniwaban-gt--prompt-touch nil t)
+    (add-hook 'after-change-functions #'oniwaban-gt--prompt-touch nil t)
+    (when with-input
+      (run-at-time 0 nil #'oniwaban-gt--prompt-accept-single (current-buffer)))
+    (funcall oniwaban-gt--prompt-listen-function)))
+
+(defun oniwaban-gt--single-candidate-p (input)
+  "Return non-nil if this prompt has exactly one candidate for INPUT."
+  (and minibuffer-completion-table
+       (= 1 (safe-length (completion-all-completions
+                          input minibuffer-completion-table
+                          minibuffer-completion-predicate (length input))))))
+
+(defun oniwaban-gt--prompt-accept-single (buffer)
+  "Accept the only candidate in the oniwaban prompt BUFFER, if there is one."
+  (when (and oniwaban-gt--prompt (eq (plist-get oniwaban-gt--prompt :buffer) buffer)
+             (buffer-live-p buffer))
+    (with-current-buffer buffer
+      (when (oniwaban-gt--single-candidate-p (minibuffer-contents-no-properties))
+        (oniwaban-gt--prompt-queue 'next)))))
+
+(defun oniwaban-gt--prompt-touch (&rest _)
+  "Restart the timeout of the open oniwaban prompt: something happened."
+  (when oniwaban-gt--prompt
+    (cancel-timer (plist-get oniwaban-gt--prompt :timer))
+    (setq oniwaban-gt--prompt
+          (plist-put oniwaban-gt--prompt :timer
+                     (run-at-time oniwaban-gt-timeout nil #'oniwaban-gt--prompt-timeout)))))
+
+(defun oniwaban-gt--prompt-timeout ()
+  "Cancel the command: nothing happened in its prompt in time."
+  (when oniwaban-gt--prompt
+    (setq oniwaban-gt--prompt-timed-out t)
+    (ding)
+    (oniwaban-gt--message "nothing said: cancelled")
+    (oniwaban-gt--prompt-queue 'cancel)))
+
+(defun oniwaban-gt--prompt-end ()
+  "Stop listening in the oniwaban prompt that is closing.
+Gives earwig back its settings and commands.  For `minibuffer-exit-hook'."
+  (let ((prompt oniwaban-gt--prompt))
+    (setq oniwaban-gt--prompt nil)
+    (when prompt
+      (cancel-timer (plist-get prompt :timer))
+      (when (earwig-stream-recording-p)
+        (earwig-stream-stop))
+      (pcase-let ((`(,cancel-words ,indicator ,indexed) (plist-get prompt :saved)))
+        (setq earwig-cancel-words cancel-words)
+        (oniwaban-gt--indicator-restore indicator)
+        (when (and (fboundp 'vertico-indexed-mode) (not indexed))
+          (vertico-indexed-mode -1)))
+      (setq earwig-extra-commands
+            (seq-remove (lambda (entry) (memq entry (plist-get prompt :entries)))
+                        earwig-extra-commands))
+      (let ((buffer (plist-get prompt :buffer)))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (oniwaban-gt-prompt-mode -1)
+            (setq oniwaban-gt--prompt-buffer-p nil)
+            (remove-hook 'minibuffer-exit-hook #'oniwaban-gt--prompt-end t)
+            (remove-hook 'post-command-hook #'oniwaban-gt--prompt-touch t)
+            (remove-hook 'after-change-functions #'oniwaban-gt--prompt-touch t)))))))
+
+(defun oniwaban-gt--prompt-listen (&optional attempt)
+  "Start a dictation in the open oniwaban prompt.
+Waits while earwig is still recording or transcribing; ATTEMPT counts
+the tries.  Needs streaming dictation, which keeps listening across
+pauses; without it, oniwaban does not listen and keys answer."
+  (run-at-time 0.3 nil
+               (lambda ()
+                 (when oniwaban-gt--prompt
+                   (cond
+                    ((oniwaban-gt--recording-p) nil)
+                    ((or (earwig--record-transcribing-p) (earwig-stream-transcribing-p))
+                     (when (< (or attempt 0) 20)
+                       (oniwaban-gt--prompt-listen (1+ (or attempt 0)))))
+                    ((not (earwig--stream-p 'dictate))
+                     (oniwaban-gt-log "not listening in the prompt: needs streaming dictation"))
+                    ((not (earwig-server-ready-p))
+                     (oniwaban-gt-log "not listening in the prompt: the speech server is not ready"))
+                    ((minibuffer-window-active-p (minibuffer-window))
+                     (with-selected-window (minibuffer-window)
+                       (earwig--toggle-recording 'dictate))))))))
+
+(defun oniwaban-gt--around-fit-to-context (function text buffer pos)
+  "Fit TEXT for BUFFER at POS with FUNCTION, unless BUFFER is an oniwaban prompt.
+Around advice for `earwig-fit-to-context'.  In an oniwaban prompt,
+dictation is typed in without punctuation and in lower case, as
+completion matches it best, with a space before it after a word."
+  (if (buffer-local-value 'oniwaban-gt--prompt-buffer-p buffer)
+      (let ((words (string-join (oniwaban-gt--words text) " ")))
+        (with-current-buffer buffer
+          (if (and (> (length words) 0)
+                   (> pos (minibuffer-prompt-end))
+                   (not (memq (char-before pos) '(?\s ?\t ?/))))
+              (concat " " words)
+            words)))
+    (funcall function text buffer pos)))
 
 ;;;; Re-running from the history
 
@@ -745,10 +1013,14 @@ whitelist and reports its problems."
         (add-to-list 'earwig-extra-commands oniwaban-gt--earwig-entry)
         (advice-add 'earwig-run-command :around #'oniwaban-gt--around-run-command)
         (advice-add 'earwig--run-step :around #'oniwaban-gt--around-run-step)
+        (advice-add 'earwig-fit-to-context :around #'oniwaban-gt--around-fit-to-context)
+        (add-hook 'minibuffer-setup-hook #'oniwaban-gt--prompt-setup)
         (oniwaban-gt-check-whitelist))
     (setq earwig-extra-commands (delete oniwaban-gt--earwig-entry earwig-extra-commands))
     (advice-remove 'earwig-run-command #'oniwaban-gt--around-run-command)
-    (advice-remove 'earwig--run-step #'oniwaban-gt--around-run-step)))
+    (advice-remove 'earwig--run-step #'oniwaban-gt--around-run-step)
+    (advice-remove 'earwig-fit-to-context #'oniwaban-gt--around-fit-to-context)
+    (remove-hook 'minibuffer-setup-hook #'oniwaban-gt--prompt-setup)))
 
 (provide 'oniwaban-gt)
 ;;; oniwaban-gt.el ends here
