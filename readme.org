@@ -1,0 +1,52 @@
+#+TITLE: oniwaban-gt: run Emacs commands by voice
+#+OPTIONS: ^:nil toc:2
+
+oniwaban-gt runs interactive Emacs commands by voice.  It is built on
+[[https://github.com/thndrbrrr/earwig][earwig]], which transcribes
+speech locally and already provides dictation and voice commands for
+editing.
+
+Status: proof of concept, under development.  The design is in
+[[file:ai/design.org][ai/design.org]].
+
+* What it does
+
+It is possible to run a command by saying "okay run" followed by its
+name, while dictating, or "run" followed by its name after pressing
+earwig's command key:
+
+- "okay run org agenda" runs =org-agenda=;
+- "okay run my agenda" runs it too, when "my agenda" is one of its
+  aliases.
+
+Only commands in a whitelist can be run.  Each command is matched by
+its own name, with spaces for its hyphens, and by the aliases given for
+it, which make commands with names that are hard to say easy to run
+("mail" for =mu4e=).
+
+A command asks for confirmation before it runs, unless the whitelist
+marks it as safe to run directly.  The question shows the command's
+arguments, and is answered by voice ("yes", "no", "cancel") or with a
+key (=y=, =n=, =C-g=).  Without an answer, the command is cancelled
+after a few seconds; earwig keeps running.
+
+* Requirements
+
+- Emacs 30.1 or newer.
+- earwig, with its speech server.  earwig is not in a package archive
+  yet, so it is not listed in Package-Requires; install it as its
+  README describes.
+
+* The name
+
+The oniwaban (御庭番) were the shogun's own agents in the Edo period.
+They were officially gardeners, reported directly to the shogun, and
+acted only on his orders.  oniwaban-gt acts only on commands its user
+has whitelisted.
+
+* Development
+
+=make help= lists the targets.  =make test= runs the ERT suite; it
+clones earwig at the commit pinned in the Makefile (=EARWIG_REV=) into
+=.deps/earwig=.  To test against another earwig checkout, name it
+explicitly: =make test EARWIG_DIR=/path=.

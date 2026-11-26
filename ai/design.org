@@ -1,0 +1,417 @@
+#+TITLE: Voice activation (VA): running interactive commands by voice
+#+STARTUP: showall
+
+Design document for the epic emacs-54f.1 "Interactive support
+exploration" (under emacs-54f "Voice support", label =voice=).  The
+discussion is bead emacs-54f.1.1.  Started 2026-11-26.
+
+Status: design, to be confirmed before the proof of concept is written.
+No code yet.  A draft, =dmg-va.org=, was written too early; it is not
+loaded, and this document replaces it.
+
+"VA" (voice activated) is the name used for this work; it stays in
+what the user sees (messages start with "VA:", the log is =*VA log*=).
+The package is =oniwaban-gt=, and its functions and variables use the
+prefix =oniwaban-gt-= (see "Where the code lives").
+
+* Goal
+
+Make it possible to run interactive commands by voice, without writing
+one VA function per voice command.  VA is built on earwig
+(=modules/earwig=, configured in =dmg-earwig.org=).
+
+* What earwig provides
+
+- Dictation and voice commands, transcribed by Orukeet.  Dictation can
+  contain commands after the wake word ("okay", "ok":
+  =earwig-wake-words=; =earwig-wake-word-commands= is t).
+- =earwig-extra-commands=: entries =(PATTERN FUNCTION HELP)=, tried
+  before earwig's own commands.  FUNCTION can be any existing command.
+- "run command NAME" (=earwig-cmd-run-command=): runs any command, or
+  opens =M-x= with the words typed in.
+- =earwig-command-auto-stop= (nil in =dmg-earwig.org= now): stops a
+  command recording after this many seconds of silence once a complete
+  command has been said.
+- =earwig-cancel-words= ("cancel", "never mind"): an utterance ending
+  with one of them runs nothing.
+- Corrections: "wrong => right" pairs, matched as whole words, ignoring
+  case.  =earwig-corrections= (every transcription),
+  =earwig-corrections-commands= (commands only),
+  =earwig-corrections-learned= (made with the correction key).
+- =earwig-indicator-texts=: what the indicator at the left of the mode
+  line (a microphone on a red block) shows for each recording state.
+- earwig works in the minibuffer (tested by the user, 2026-11-26).
+
+* Design
+
+** Two separate problems
+
+1. *Running a specific command*: the utterance names a whitelisted
+   command, by its name or an alias.  This document covers it.
+2. *M-x by voice*: choosing a command from a completion prompt.  A
+   separate problem, with its own bead (emacs-54f.1.4).  Problem 1 uses
+   it only as an optional fallback (see "Names that do not match").
+
+** Trigger: "okay run NAME"
+
+VA is triggered by "run" followed by a whitelisted name or alias.
+While dictating, the user pauses and says "okay run my agenda".  With
+the earwig command key, the user says "run my agenda"; earwig drops an
+"okay" said out of habit.
+
+It is one entry in =earwig-extra-commands= (pattern =run \(.+\)=).
+earwig itself does not change.  Because the entry is tried before
+earwig's own commands, it also receives earwig's "run command NAME":
+"command NAME" is not a whitelisted name, so it goes to the fallback.
+
+The trigger is explicit: ordinary dictation never reaches VA.
+
+** Whitelist, with aliases
+
+Only whitelisted commands can be run.  The whitelist is a plist that
+also holds the aliases:
+
+#+begin_src emacs-lisp
+(defvar oniwaban-gt-commands
+  '((org-agenda          :say ("my agenda") :confirm nil)
+    (mu4e                :say ("mail" "email") :confirm nil)
+    (org-todo            :modes (org-mode))
+    (kill-current-buffer :say ("kill buffer"))))
+#+end_src
+
+- A command is always matched by its own name, with spaces for its
+  hyphens: "run org agenda" runs =org-agenda=.
+- =:say= adds other ways to say it: names hard to say (=mu4e= as
+  "mail") and phrases the user prefers ("my agenda").
+- Confirmation is required by default.  =:confirm nil= runs the command
+  without asking; the user gives it to commands that cannot damage
+  anything.  An entry without =:confirm= asks, so the code tests whether
+  the key is present (=plist-member=), not only its value.
+- =:modes= limits the command to buffers of those modes.  A command
+  that declares its modes itself (=(interactive nil org-mode)=) uses
+  those.  Elsewhere VA refuses it with a message.
+- The whitelist is checked when VA is activated: an alias used by two
+  commands, and an alias that is the start of another one, are
+  reported.
+
+** Matching the utterance
+
+- The longest whitelisted name or alias at the start of the words after
+  "run" is the command; the rest is its first argument: "run switch to
+  buffer notes" gives =switch-to-buffer= and "notes".
+- "with prefix" (=C-u=) and "with argument four" (numeric prefix
+  argument) are removed from the end first, so they are never typed
+  into a prompt.
+
+*** Names that do not match
+
+When the words do not start with a whitelisted name or alias, VA warns
+("VA: no command \"...\"").  With =oniwaban-gt-fallback-to-mx= (default t)
+it then opens VA's own M-x prompt with the words typed in (M-x by
+voice, emacs-54f.1.4); with nil it only warns.
+
+** Arguments
+
+Almost every way a command reads its arguments uses the minibuffer
+(=completing-read=, =read-string=, =read-file-name=, =read-buffer=, the
+interactive codes =b=, =f=, =s=, =n=, =x=), so making prompts usable by
+voice covers nearly all commands.
+
+- The rest of the utterance fills the first prompt
+  (=earwig-with-input= does this).  When completion leaves exactly one
+  candidate, it is accepted.
+- Each later prompt is answered when it appears, by voice or with keys.
+  There is no separator word between arguments.
+- Arguments are read in order: an interactive command cannot skip one
+  or return to an earlier one.  "okay next" on an empty prompt accepts
+  its default.
+- The region (=r=) and point (=d=) come from the buffer: the user selects
+  by voice first ("select last paragraph"), then runs the command.  VA
+  refuses a command that needs a region when none is active.
+- The type of each argument is known (interactive code, and completion
+  category at the prompt), so the spoken text can be converted: spoken
+  numbers become digits (=earwig-parse-number=); buffers and commands
+  are matched loosely.  File names: bead emacs-54f.1.5.
+
+** Voice in prompts
+
+When a command run by VA opens a prompt, listening starts without a
+key.  The prompt follows earwig's dictation model: plain speech is
+text, and "okay" followed by a pause marks a prompt command.  Only the
+wake word marks a command, so an argument may contain any word.
+
+Dictated text is cleaned before it is used: punctuation is removed (a
+trailing period makes orderless find nothing) and the text is
+lowercased (=orderless-smart-case= is on, so a capital makes the match
+case-sensitive).
+
+=vertico-indexed-mode= is turned on for VA prompts only, so the
+candidates show the numbers "okay pick N" refers to.
+
+Voice and keys can be mixed at every step: the prompts are ordinary
+minibuffers.
+
+| Say              | Does                                               | Key       | Function                     |
+|------------------+----------------------------------------------------+-----------+------------------------------|
+| okay next        | submit this prompt, go to the next argument;       | RET       | =vertico-exit=               |
+|                  | after the last one, go to the confirmation         |           |                              |
+| okay cancel      | abort the command; nothing runs                    | C-g       | =abort-recursive-edit=       |
+| okay down        | next candidate                                     | C-n       | =vertico-next=               |
+| okay up          | previous candidate                                 | C-p       | =vertico-previous=           |
+| okay plus N      | move down N candidates                             | C-u N C-n | =vertico-next= with N        |
+| okay minus N     | move up N candidates                               | C-u N C-p | =vertico-previous= with N    |
+| okay pick N      | select candidate N; does not submit                | M-N       | =vertico-indexed= selection  |
+| okay first       | first candidate                                    | M-<       | =vertico-first=              |
+| okay last        | last candidate                                     | M->       | =vertico-last=               |
+| okay page down   | next page of candidates                            | C-v       | =vertico-scroll-up=          |
+| okay page up     | previous page of candidates                        | M-v       | =vertico-scroll-down=        |
+| okay as typed    | submit the input itself, not the candidate         | M-RET     | =vertico-exit-input=         |
+| okay complete    | put the candidate in the input, to keep editing    | TAB       | =vertico-insert=             |
+| okay previous    | previous answer from the history                   | M-p       | =previous-history-element=   |
+| okay clear       | empty the input                                    |           | =delete-minibuffer-contents= |
+| okay delete word | delete the last word of the input                  | M-DEL     | =backward-kill-word=         |
+| okay parent      | in a file prompt, go up one directory              | DEL at /  | =vertico-directory-up=       |
+| okay help        | list these commands                                |           |                              |
+
+N is a spoken number or digits; Orukeet may write "plus" and "minus" as
+=+= and =-=, and both are accepted.
+
+earwig's own editing commands ("okay select last word", "okay scratch
+that") may also work on the text of a prompt; to be checked in the
+proof of concept.
+
+"okay cancel" reaches VA only if earwig does not drop it first, so
+=earwig-cancel-words= is emptied while VA listens.
+
+** Confirmation
+
+A command that needs confirmation is asked about after all its
+arguments are read, and the question shows them: "Run replace-string:
+Monday, Tuesday?".  For a string interactive spec such as
+="sReplace: \nsWith: "= the prompts are paired with the values.
+
+It is done with a one-time =:around= advice on the command:
+
+1. VA adds the advice; it removes itself on its first call, so no other
+   call is affected.
+2. VA runs the command with =call-interactively=.  The advice keeps the
+   command's interactive spec, so Emacs reads the arguments as usual,
+   with every interactive code.
+3. Emacs calls the advice with the arguments; the command has not run.
+4. The advice asks the question, non-blocking: it saves the command,
+   its arguments, the buffer, window and prefix argument, and returns.
+5. "yes" restores the buffer, window and prefix argument and runs the
+   command with =funcall-interactively=, so =called-interactively-p=
+   behaves the same.  "no" and "cancel" drop it; nothing has run.
+
+The buffer may change between the question and the answer.
+
+The question is answered by voice or with keys:
+
+- Listening starts without a key; recording stops after a short
+  silence once an answer is said (=earwig-command-auto-stop=, about
+  1.5 seconds, set while VA listens).
+- Keys: y (yes), n (no), C-g (cancel).  A key answer stops the
+  recording.  Other keys are ignored by the question.
+- Answers: "yes / yeah / yep / do it / confirm", "no / nope",
+  "cancel / never mind / stop".  Case and punctuation are ignored.  The
+  whole utterance must match an answer, so "I said no, yes is wrong"
+  can never be read as yes.
+- The question is not a =y-or-n-p=: that would block Emacs until it is
+  answered.
+
+While a question is pending, other voice commands are refused with a
+message.
+
+** Timeout and cancelling
+
+=oniwaban-gt-timeout= (user configurable, 8 seconds by default) applies to
+the confirmation and to VA prompts.  If the user does nothing within
+it, the VA command is cancelled: nothing runs, the recording VA started
+stops, and the user is notified (a message, a bell, an entry in
+=*VA log*=).
+
+For the confirmation, an utterance that is not an answer is reported
+and logged, and VA listens again; a second one cancels the command.  An
+utterance is one recording that contains speech; silence is left to the
+timeout.  There is one timeout for the whole question: the second try
+does not restart it, so background speech cannot keep the question
+open.
+
+This protects against a misfire while the user is away: background
+speech cannot confirm a command, and the microphone is not left
+recording.
+
+Cancelling affects only the VA command.  earwig stays on and waits for
+commands or dictation as before.
+
+** Chains
+
+A VA command always ends an "and then" chain: the steps after it are
+refused with a message.
+
+** History and re-running
+
+VA keeps a history of its invocations: the command, the arguments
+gathered, the time, and how it ended (ran, declined, cancelled by the
+timeout, cancelled with "okay cancel").  Cancelling loses nothing: the
+arguments were already gathered.
+
+- =oniwaban-gt-history-size= limits it (the oldest entries are dropped).
+  0 or nil means no limit.  The default is 100, as Emacs's
+  =history-length=.
+- =oniwaban-gt-repeat= (similar to =repeat-complex-command=) reads an entry
+  with =completing-read= and re-runs it with its saved arguments,
+  without prompts.  With =C-u= it re-runs the last cancelled command.
+- Every re-run asks the confirmation before running, also at the
+  keyboard.
+- The command runs in the current buffer.  Stale arguments get no
+  special handling: =repeat-complex-command= has the same problem, and
+  the command deals with them.
+- =oniwaban-gt-repeat= is an interactive command too, so it can be
+  whitelisted ("run repeat").  The history records the command that is
+  re-run, never =oniwaban-gt-repeat= itself.
+
+** Help
+
+"help" lists what can be said; earwig's "what can I say" is not used
+for VA.  "run help" lists the whitelist, with the aliases and whether
+each command asks for confirmation; "okay help" in a VA prompt lists
+the prompt commands.
+
+** Log: =*VA log*=
+
+Every VA event is written to =*VA log*=, with the time: each command run
+and its arguments, and VA's messages (refused, not understood, timed
+out, cancelled).  The buffer is permanent: it keeps every invocation and
+is not cleared.  Logging is controlled by =oniwaban-gt-debug=, on by default.
+
+** Indicator
+
+earwig's indicator (=earwig-indicator-texts=, at the left of the mode
+line) also shows VA's states, with icons other than the microphone:
+listening for a confirmation, and listening in a prompt.
+
+** Corrections for prompts
+
+Corrections are split by where the text goes: buffer corrections (what
+=earwig-corrections= is now) and minibuffer corrections
+(=oniwaban-gt-corrections-minibuffer=, for names of nodes, buffers or
+commands misheard as ordinary words).  The learned corrections are
+split the same way.  An option lets prompts use the buffer corrections
+as well.  The set is chosen by the buffer the text goes to
+(=earwig--record-target=, =earwig--stream-target=), not by whether a
+minibuffer is active.
+
+earwig applies its corrections to all dictation and does not tell where
+the text goes, so this needs advice on =earwig--corrections=.
+
+** Safety rules
+
+- Only whitelisted commands run, and they ask for confirmation unless
+  marked otherwise.
+- Nothing said by voice changes VA's configuration: the whitelist, the
+  corrections and the confirmation flags change only in code or with
+  Customize.
+- Questions a command asks while it runs (=kill-buffer= on a modified
+  buffer: "Buffer modified; kill anyway?") are answered with keys, not
+  by voice: the user keeps full control there.
+- Nested minibuffers are turned off while a VA prompt is open
+  (=enable-recursive-minibuffers= nil), which avoids the problems in
+  "Later: recursive edits".
+
+** Implementation constraints accepted
+
+- The pending question and VA's state are global variables (mutation
+  approved by the user, 2026-11-26): the answer arrives in a later
+  command.
+- VA depends on earwig internals: =earwig--toggle-recording= (start
+  listening), =earwig--corrections= (corrections per target),
+  =earwig--record-target= (where the text goes), and emptying
+  =earwig-cancel-words= while VA listens.  An earwig update may break
+  them; accepted.
+
+* Where the code lives
+
+A new module, =modules/dmg/oniwaban-gt=, with tests and CI like the
+other =-gt= packages.  The user creates its repository and commits in
+it.
+
+The name: the oniwaban (御庭番) were the shogun's own agents in the Edo
+period, officially gardeners, who reported directly to him and acted
+only on his orders, as VA acts only on the user's commands.
+
+* Testing
+
+Tests cover as much as possible.  Most of VA can be tested without a
+microphone, by passing text to earwig's command handling
+(=earwig-run-command=) instead of speaking: matching, aliases, prefix
+phrases, confirmation answers, the two-utterance rule, timeouts,
+history and re-running.
+
+* Proof of concept: scope
+
+In the first version:
+
+- trigger "okay run NAME", whitelist with aliases, =:confirm=, =:modes=,
+  whitelist check, matching with the rest as first argument, prefix
+  phrases, warning for names that do not match;
+- the fallback to VA's M-x (=oniwaban-gt-fallback-to-mx=), in its simplest
+  form: a =completing-read= over the whitelist with the words typed in;
+- confirmation after the arguments, by voice and keys, with the
+  timeout and the two-utterance rule;
+- voice in prompts with the prompt commands, text cleanup, and
+  =vertico-indexed-mode= in VA prompts;
+- chains ended by a VA command;
+- history, =oniwaban-gt-repeat= (with =C-u=), help, =*VA log*=, the
+  indicator;
+- tests.
+
+Later:
+
+- corrections for prompts (needs the advice on =earwig--corrections=);
+- file names (emacs-54f.1.5);
+- M-x by voice in full (emacs-54f.1.4);
+- adding commands VA ran to =command-history=, and keeping the history
+  across sessions (savehist);
+- "okay back" (below);
+- org-roam-node-find by voice (below);
+- always-on listening, so the first utterance needs no key;
+- a macOS notification on timeout.
+
+* Later: going back to an earlier argument
+
+"okay back": record each prompt and its answer; abort the command
+(nothing has run yet) and restart it, submitting the earlier answers
+automatically and leaving the chosen prompt, and the ones after it,
+filled with the old answers.  Before submitting a recorded answer,
+check that the prompt text matches, and stop replaying at the first
+difference.  "okay change two" at the confirmation does the same.  Not
+a priority: most commands take one argument.
+
+* Later: org-roam-node-find by voice
+
+=org-roam-node-find= with =consult-org-roam-mode= reads the node with
+consult.  orderless matches the spoken words against the whole line of
+=org-roam-node-display-template= (TODO, tags, title, file, outline
+path), and vertico sorts by history.
+
+- orderless requires every word to match, so one misheard word leaves
+  no candidates: filter the node list before opening the prompt, and if
+  nothing matches, drop the words that match no node, or fall back to
+  flex matching.
+- One match: open it without a prompt (opening a node changes nothing).
+- =org-roam-node-find= creates a node when the input matches none; the
+  voice version must only open existing nodes.  Creating a node is a
+  separate command that always asks.
+- Node aliases (=ROAM_ALIASES=) are the place for titles hard to say.
+- The filtered finders (=dmg-org-roam-prarea-visit=) can be whitelisted
+  with their own aliases.
+
+* Later: recursive edits
+
+If nested minibuffers are ever allowed in VA prompts: corrections
+follow the target buffer; VA prompt state belongs to the minibuffer
+depth it was opened at; "okay cancel" aborts only the innermost level;
+entering a recursive edit stops VA's listening, and returning to the
+VA prompt starts it again with a new timeout.
