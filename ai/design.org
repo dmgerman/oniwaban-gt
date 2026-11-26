@@ -220,6 +220,15 @@ The question is answered by voice or with keys:
   can never be read as yes.
 - The question is not a =y-or-n-p=: that would block Emacs until it is
   answered.
+- The speech server is never started or stopped by oniwaban.  To hear
+  the answer without a key, oniwaban starts one command recording, as
+  the command key would, and the pause after the answer ends it.  When
+  earwig is already recording, oniwaban does not start another one; if
+  the speech server is not ready, it does not listen, and the keys
+  answer.
+- Open: while streaming dictation runs, plain "yes" is dictated into
+  the buffer; only "okay yes" is a command.  Proposed: accept that, and
+  say so; or stop the dictation while a question waits.
 
 While a question is pending, other voice commands are refused with a
 message.
@@ -329,7 +338,8 @@ the text goes, so this needs advice on =earwig--corrections=.
 - oniwaban depends on earwig internals: =earwig--run-step= (advised, to
   end a chain after an oniwaban command), =earwig--toggle-recording= (start
   listening), =earwig--corrections= (corrections per target),
-  =earwig--record-target= (where the text goes), and emptying
+  =earwig--record-target= (where the text goes), =earwig--record-process=
+and =earwig--record-transcribing-p= (whether earwig is busy), and emptying
   =earwig-cancel-words= while oniwaban listens.  An earwig update may break
   them; accepted.
 

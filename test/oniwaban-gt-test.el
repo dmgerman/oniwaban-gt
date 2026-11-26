@@ -502,5 +502,143 @@ afterwards."
       (oniwaban-gt-mx))
     (should (equal oniwaban-gt-test--calls '((greet ""))))))
 
+;;;; Asking a question
+
+(defvar oniwaban-gt-test--answers nil
+  "Answers the test questions received, most recent first.")
+
+(defvar oniwaban-gt-test--listened 0
+  "How many times oniwaban started listening in a test.")
+
+(defmacro oniwaban-gt-test-with-question (&rest body)
+  "Run BODY with oniwaban on and listening replaced by a counter.
+Restores earwig's settings and drops a question left pending."
+  (declare (indent 0))
+  `(let ((earwig-extra-commands '(("keep me" ignore "keep me")))
+         (earwig-cancel-words '("cancel" "never mind"))
+         (earwig-command-auto-stop nil)
+         (oniwaban-gt-commands nil)
+         (oniwaban-gt-test--answers nil)
+         (oniwaban-gt-test--listened 0)
+         (oniwaban-gt--listen-function (lambda () (cl-incf oniwaban-gt-test--listened))))
+     (oniwaban-gt-test-with-log
+       (unwind-protect
+           (progn (oniwaban-gt-mode 1) ,@body)
+         (oniwaban-gt--end-question)
+         (oniwaban-gt-mode -1)))))
+
+(defun oniwaban-gt-test--ask ()
+  "Ask a test question; its answer goes to `oniwaban-gt-test--answers'."
+  (oniwaban-gt-ask "Run it?" (lambda (answer) (push answer oniwaban-gt-test--answers))))
+
+(ert-deftest oniwaban-gt-test-ask-listens-and-changes-earwig ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (should oniwaban-gt--pending)
+    (should (= oniwaban-gt-test--listened 1))
+    (should (null earwig-cancel-words))
+    (should (equal earwig-command-auto-stop oniwaban-gt-auto-stop))
+    (should (equal (oniwaban-gt-test--log-lines) '("Run it?  Say yes, no or cancel")))))
+
+(ert-deftest oniwaban-gt-test-ask-answers-by-voice ()
+  (dolist (case '(("Yes." yes) ("yeah" yes) ("Do it!" yes) ("no" no) ("Nope." no)
+                  ("Cancel." cancel) ("never mind" cancel) ("stop" cancel)))
+    (oniwaban-gt-test-with-question
+      (oniwaban-gt-test--ask)
+      (earwig-run-command (car case))
+      (should (equal oniwaban-gt-test--answers (cdr case)))
+      (should-not oniwaban-gt--pending))))
+
+(ert-deftest oniwaban-gt-test-ask-answers-with-keys ()
+  (should (eq (keymap-lookup oniwaban-gt-answer-map "y") #'oniwaban-gt-answer-yes))
+  (should (eq (keymap-lookup oniwaban-gt-answer-map "n") #'oniwaban-gt-answer-no))
+  (should (eq (keymap-lookup oniwaban-gt-answer-map "C-g") #'oniwaban-gt-answer-cancel))
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (call-interactively #'oniwaban-gt-answer-no)
+    (should (equal oniwaban-gt-test--answers '(no)))))
+
+(ert-deftest oniwaban-gt-test-ask-restores-earwig ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (oniwaban-gt-answer-yes)
+    (should (equal earwig-cancel-words '("cancel" "never mind")))
+    (should (null earwig-command-auto-stop))
+    (should (equal earwig-extra-commands
+                   (list oniwaban-gt--earwig-entry '("keep me" ignore "keep me"))))))
+
+(ert-deftest oniwaban-gt-test-ask-whole-utterance-only ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (earwig-run-command "I said no, yes is wrong")
+    (should-not oniwaban-gt-test--answers)
+    (should oniwaban-gt--pending)))
+
+(ert-deftest oniwaban-gt-test-ask-one-retry-then-cancel ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (let ((timer (plist-get oniwaban-gt--pending :timer)))
+      (earwig-run-command "breaking news")
+      (should oniwaban-gt--pending)
+      (should (= oniwaban-gt-test--listened 2))
+      ;; The timeout is not restarted
+      (should (eq (plist-get oniwaban-gt--pending :timer) timer)))
+    (earwig-run-command "the weather")
+    (should-not oniwaban-gt--pending)
+    (should (equal oniwaban-gt-test--answers '(timeout)))
+    (should (member "heard \"breaking news\".  Run it?  Say yes, no or cancel"
+                    (oniwaban-gt-test--log-lines)))
+    (should (member "heard \"the weather\": no answer understood, cancelled"
+                    (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-ask-a-retry-can-still-be-answered ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (earwig-run-command "breaking news")
+    (earwig-run-command "yes")
+    (should (equal oniwaban-gt-test--answers '(yes)))))
+
+(ert-deftest oniwaban-gt-test-ask-refuses-other-commands ()
+  (oniwaban-gt-test-with-question
+    (let ((oniwaban-gt-commands '((oniwaban-gt-test--hello :confirm nil)))
+          (oniwaban-gt-test--calls nil))
+      (oniwaban-gt-test--ask)
+      (earwig-run-command "run oniwaban gt test hello")
+      (should-not oniwaban-gt-test--calls)
+      (should oniwaban-gt--pending))))
+
+(ert-deftest oniwaban-gt-test-ask-timeout-cancels ()
+  (oniwaban-gt-test-with-question
+    (cl-letf (((symbol-function 'ding) #'ignore))
+      (oniwaban-gt-test--ask)
+      (oniwaban-gt--timeout))
+    (should (equal oniwaban-gt-test--answers '(timeout)))
+    (should-not oniwaban-gt--pending)
+    (should (equal earwig-cancel-words '("cancel" "never mind")))
+    (should (member "no answer: cancelled" (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-ask-timer-uses-the-timeout ()
+  (oniwaban-gt-test-with-question
+    (let ((oniwaban-gt-timeout 0.05))
+      (cl-letf (((symbol-function 'ding) #'ignore))
+        (oniwaban-gt-test--ask)
+        (with-timeout (2 (ert-fail "the timeout did not fire"))
+          (while oniwaban-gt--pending
+            (accept-process-output nil 0.01)))))
+    (should (equal oniwaban-gt-test--answers '(timeout)))))
+
+(ert-deftest oniwaban-gt-test-ask-only-one-question ()
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (should-error (oniwaban-gt-test--ask) :type 'user-error)))
+
+(ert-deftest oniwaban-gt-test-ask-answer-runs-in-the-asking-window ()
+  (oniwaban-gt-test-with-question
+    (let ((window (selected-window))
+          (seen nil))
+      (oniwaban-gt-ask "Run it?" (lambda (_) (setq seen (selected-window))))
+      (oniwaban-gt-answer-yes)
+      (should (eq seen window)))))
+
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

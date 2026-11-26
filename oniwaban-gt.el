@@ -260,6 +260,174 @@ ended, as in `oniwaban-gt-history'."
                    (if args (format " %S" args) "")
                    (if prefix (format " (prefix %S)" prefix) "")))
 
+;;;; Asking a question: yes, no or cancel
+
+(defcustom oniwaban-gt-timeout 8
+  "Seconds oniwaban waits for an answer before it cancels the command."
+  :type 'number)
+
+(defcustom oniwaban-gt-auto-stop 1.5
+  "Seconds of silence after an answer that end its recording.
+`earwig-command-auto-stop' while oniwaban listens for an answer."
+  :type 'number)
+
+(defcustom oniwaban-gt-answers
+  '((yes    . ("yes" "yeah" "yep" "yup" "sure" "do it" "confirm" "go ahead"))
+    (no     . ("no" "nope" "don't"))
+    (cancel . ("cancel" "never mind" "nevermind" "stop" "abort")))
+  "What can be said for each answer to a question.
+The whole utterance must be one of these, ignoring case and
+punctuation, so \"I said no, yes is wrong\" is no answer at all."
+  :type '(alist :key-type (choice (const yes) (const no) (const cancel))
+                :value-type (repeat string)))
+
+(defvar oniwaban-gt--pending nil
+  "The question waiting for an answer, a plist, or nil.
+:prompt the question, :callback the function the answer goes to,
+:window where it was asked, :timer the timeout, :retries utterances
+heard that were no answer, :saved earwig's settings to restore.")
+
+(defvar oniwaban-gt--listen-function #'oniwaban-gt--listen
+  "Function that starts listening for the answer to the pending question.
+The tests replace it, to run without a microphone.")
+
+(defvar-keymap oniwaban-gt-answer-map
+  :doc "Keys that answer the pending question."
+  "y" #'oniwaban-gt-answer-yes
+  "n" #'oniwaban-gt-answer-no
+  "C-g" #'oniwaban-gt-answer-cancel)
+
+(defun oniwaban-gt--answer-entries ()
+  "Return the `earwig-extra-commands' entries of the pending question.
+One per answer, and one that takes anything else, so that nothing else
+said runs while the question waits."
+  (append
+   (mapcar (lambda (answer)
+             (list (regexp-opt (cdr answer))
+                   (intern (format "oniwaban-gt-answer-%s" (car answer)))
+                   (format "%s  (oniwaban: answer)" (string-join (cdr answer) " | "))))
+           oniwaban-gt-answers)
+   (list (list ".+" #'oniwaban-gt--not-an-answer "(oniwaban: anything else)"))))
+
+(defun oniwaban-gt--question-entry-p (entry)
+  "Return non-nil if ENTRY of `earwig-extra-commands' is a question's."
+  (memq (nth 1 entry) '(oniwaban-gt-answer-yes oniwaban-gt-answer-no
+                        oniwaban-gt-answer-cancel oniwaban-gt--not-an-answer)))
+
+(defun oniwaban-gt-ask (prompt callback)
+  "Ask PROMPT, to be answered with yes, no or cancel, by voice or a key.
+The question does not wait: it returns at once, and CALLBACK is called
+later with the answer, `yes', `no' or `cancel', or `timeout' when
+nothing is answered within `oniwaban-gt-timeout' seconds or two
+utterances are no answer.  CALLBACK runs in the window the question was
+asked from.  While the question waits, oniwaban listens for the
+answer, other voice commands are refused, and keys answer it:
+\\<oniwaban-gt-answer-map>\\[oniwaban-gt-answer-yes] yes, \\[oniwaban-gt-answer-no] no, \\[oniwaban-gt-answer-cancel] cancel."
+  (when oniwaban-gt--pending
+    (user-error "Answer the pending oniwaban question first"))
+  (setq oniwaban-gt--pending
+        (list :prompt prompt
+              :callback callback
+              :window (selected-window)
+              :retries 0
+              :saved (list earwig-cancel-words earwig-command-auto-stop)
+              :timer (run-at-time oniwaban-gt-timeout nil #'oniwaban-gt--timeout)))
+  ;; "cancel" must reach the question, not make earwig drop what was said
+  (setq earwig-cancel-words nil
+        earwig-command-auto-stop oniwaban-gt-auto-stop
+        earwig-extra-commands (append (oniwaban-gt--answer-entries)
+                                      earwig-extra-commands))
+  (set-transient-map oniwaban-gt-answer-map (lambda () oniwaban-gt--pending))
+  (oniwaban-gt--message "%s  Say yes, no or cancel" prompt)
+  (funcall oniwaban-gt--listen-function))
+
+(defun oniwaban-gt--recording-p ()
+  "Return non-nil while earwig records."
+  (or (earwig-stream-recording-p) (process-live-p earwig--record-process)))
+
+(defun oniwaban-gt--listen (&optional attempt)
+  "Start listening for the answer to the pending question.
+Waits while earwig is still recording or transcribing, as when the
+question comes from a voice command; ATTEMPT counts the tries."
+  (run-at-time 0.3 nil
+               (lambda ()
+                 (when oniwaban-gt--pending
+                   (cond
+                    ((oniwaban-gt--recording-p) nil)
+                    ((or (earwig--record-transcribing-p) (earwig-stream-transcribing-p))
+                     (when (< (or attempt 0) 20)
+                       (oniwaban-gt--listen (1+ (or attempt 0)))))
+                    ((not (earwig-server-ready-p))
+                     (oniwaban-gt-log "not listening: the speech server is not ready"))
+                    (t
+                     (let ((window (plist-get oniwaban-gt--pending :window)))
+                       (with-selected-window (if (window-live-p window) window (selected-window))
+                         (earwig--toggle-recording 'command)))))))))
+
+(defun oniwaban-gt--end-question ()
+  "End the pending question and return it.
+Stops listening and gives earwig back its settings and commands."
+  (let ((question oniwaban-gt--pending))
+    (setq oniwaban-gt--pending nil)
+    (when question
+      (cancel-timer (plist-get question :timer))
+      (when (process-live-p earwig--record-process)
+        (earwig-cancel-recording))
+      (pcase-let ((`(,cancel-words ,auto-stop) (plist-get question :saved)))
+        (setq earwig-cancel-words cancel-words
+              earwig-command-auto-stop auto-stop))
+      (setq earwig-extra-commands
+            (seq-remove #'oniwaban-gt--question-entry-p earwig-extra-commands)))
+    question))
+
+(defun oniwaban-gt--answer (answer)
+  "Answer the pending question with ANSWER, and pass it on."
+  (let ((question (oniwaban-gt--end-question)))
+    (when question
+      (let ((window (plist-get question :window)))
+        (if (window-live-p window)
+            (with-selected-window window
+              (funcall (plist-get question :callback) answer))
+          (funcall (plist-get question :callback) answer))))))
+
+(defun oniwaban-gt-answer-yes ()
+  "Answer the pending question with yes."
+  (interactive)
+  (oniwaban-gt--answer 'yes))
+
+(defun oniwaban-gt-answer-no ()
+  "Answer the pending question with no."
+  (interactive)
+  (oniwaban-gt--answer 'no))
+
+(defun oniwaban-gt-answer-cancel ()
+  "Cancel the pending question."
+  (interactive)
+  (oniwaban-gt--answer 'cancel))
+
+(defun oniwaban-gt--timeout ()
+  "Cancel the pending question: nothing was answered in time."
+  (when oniwaban-gt--pending
+    (ding)
+    (oniwaban-gt--message "no answer: cancelled")
+    (oniwaban-gt--answer 'timeout)))
+
+(defun oniwaban-gt--not-an-answer ()
+  "Handle an utterance that is no answer to the pending question.
+The first time, report it and listen again; the second time, cancel.
+The timeout is not restarted."
+  (when oniwaban-gt--pending
+    (let ((heard (string-trim (or earwig-raw-command ""))))
+      (if (< (plist-get oniwaban-gt--pending :retries) 1)
+          (progn
+            (setq oniwaban-gt--pending (plist-put oniwaban-gt--pending :retries 1))
+            (oniwaban-gt--message "heard \"%s\".  %s  Say yes, no or cancel"
+                                  heard (plist-get oniwaban-gt--pending :prompt))
+            (funcall oniwaban-gt--listen-function))
+        (ding)
+        (oniwaban-gt--message "heard \"%s\": no answer understood, cancelled" heard)
+        (oniwaban-gt--answer 'timeout)))))
+
 ;;;; Running a command
 
 (defcustom oniwaban-gt-fallback-to-mx t
