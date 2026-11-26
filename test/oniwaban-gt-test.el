@@ -743,5 +743,66 @@ Restores earwig's settings and drops a question left pending."
       (earwig-run-command "run in region")
       (should (equal oniwaban-gt-test--calls '((region 1 5)))))))
 
+;;;; Re-running from the history
+
+(ert-deftest oniwaban-gt-test-repeat-asks-and-reruns ()
+  (oniwaban-gt-test-with-confirmation
+    (earwig-run-command "run replace Monday")
+    (earwig-run-command "no")
+    (should (equal (oniwaban-gt-test--outcomes) '(declined)))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (car (all-completions "" collection)))))
+      (call-interactively #'oniwaban-gt-repeat))
+    (should (equal (plist-get oniwaban-gt--pending :prompt)
+                   "Run oniwaban-gt-test--replace: monday, ?"))
+    (oniwaban-gt-answer-yes)
+    (should (equal (mapcar #'butlast oniwaban-gt-test--calls) '((replace "monday" ""))))
+    (should (equal (oniwaban-gt-test--outcomes) '(ran declined)))))
+
+(ert-deftest oniwaban-gt-test-repeat-with-prefix-takes-the-last-cancelled ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt--record 'oniwaban-gt-test--hello nil nil 'ran)
+    (oniwaban-gt--record 'oniwaban-gt-test--greet '("old") nil 'timeout)
+    (oniwaban-gt--record 'oniwaban-gt-test--greet '("new") nil 'cancelled)
+    (oniwaban-gt--record 'oniwaban-gt-test--hello nil nil 'declined)
+    (let ((current-prefix-arg '(4)))
+      (call-interactively #'oniwaban-gt-repeat))
+    (should (equal (plist-get oniwaban-gt--pending :prompt)
+                   "Run oniwaban-gt-test--greet: new?"))
+    (oniwaban-gt-answer-yes)
+    (should (equal oniwaban-gt-test--calls '((greet "new"))))))
+
+(ert-deftest oniwaban-gt-test-repeat-nothing-to-repeat ()
+  (oniwaban-gt-test-with-confirmation
+    (should-error (call-interactively #'oniwaban-gt-repeat) :type 'user-error)
+    (oniwaban-gt--record 'oniwaban-gt-test--hello nil nil 'ran)
+    (let ((current-prefix-arg '(4)))
+      (should-error (call-interactively #'oniwaban-gt-repeat) :type 'user-error))))
+
+(ert-deftest oniwaban-gt-test-repeat-choices-most-recent-first ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt--record 'oniwaban-gt-test--hello nil nil 'ran)
+    (oniwaban-gt--record 'oniwaban-gt-test--greet '("x") nil 'timeout)
+    (let ((offered nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq offered (all-completions "" collection))
+                   (car offered))))
+        (call-interactively #'oniwaban-gt-repeat))
+      (should (string-prefix-p "1. oniwaban-gt-test--greet \"x\"  (timeout, " (car offered)))
+      (should (string-prefix-p "2. oniwaban-gt-test--hello  (ran, " (cadr offered))))))
+
+(ert-deftest oniwaban-gt-test-repeat-by-voice-records-the-command-only ()
+  (oniwaban-gt-test-with-confirmation
+    (let ((oniwaban-gt-commands (cons '(oniwaban-gt-repeat :say ("repeat") :confirm nil)
+                                      oniwaban-gt-commands)))
+      (oniwaban-gt--record 'oniwaban-gt-test--greet '("x") nil 'cancelled)
+      (earwig-run-command "run repeat with prefix")
+      (earwig-run-command "yes")
+      (should (equal oniwaban-gt-test--calls '((greet "x"))))
+      (should (equal (mapcar (lambda (entry) (plist-get entry :command)) oniwaban-gt-history)
+                     '(oniwaban-gt-test--greet oniwaban-gt-test--greet))))))
+
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

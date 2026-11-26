@@ -250,15 +250,17 @@ the prefix argument, :time when it ended, and :outcome how: `ran',
 (defun oniwaban-gt--record (command args prefix outcome)
   "Add an invocation of COMMAND to the history, and log it.
 ARGS are its arguments, PREFIX its prefix argument, OUTCOME how it
-ended, as in `oniwaban-gt-history'."
-  (setq oniwaban-gt-history
-        (oniwaban-gt--history-limit
-         (cons (list :command command :args args :prefix prefix
-                     :time (current-time) :outcome outcome)
-               oniwaban-gt-history)))
-  (oniwaban-gt-log "%s %s%s%s" outcome command
-                   (if args (format " %S" args) "")
-                   (if prefix (format " (prefix %S)" prefix) "")))
+ended, as in `oniwaban-gt-history'.  `oniwaban-gt-repeat' is not
+recorded: the command it re-runs is."
+  (unless (eq command 'oniwaban-gt-repeat)
+    (setq oniwaban-gt-history
+          (oniwaban-gt--history-limit
+           (cons (list :command command :args args :prefix prefix
+                       :time (current-time) :outcome outcome)
+                 oniwaban-gt-history)))
+    (oniwaban-gt-log "%s %s%s%s" outcome command
+                     (if args (format " %S" args) "")
+                     (if prefix (format " (prefix %S)" prefix) ""))))
 
 ;;;; Asking a question: yes, no or cancel
 
@@ -603,6 +605,55 @@ annotated with its command."
          (choice (minibuffer-with-setup-hook (lambda () (when input (insert input)))
                    (completing-read "oniwaban run: " choices nil t))))
     (oniwaban-gt--invoke (cdr (assoc choice choices)) nil nil)))
+
+;;;; Re-running from the history
+
+(defun oniwaban-gt--history-label (index entry)
+  "Return how the history ENTRY at INDEX is shown when choosing one."
+  (format "%d. %s%s  (%s, %s)"
+          (1+ index)
+          (plist-get entry :command)
+          (mapconcat (lambda (arg) (format " %S" arg)) (plist-get entry :args) "")
+          (plist-get entry :outcome)
+          (format-time-string "%H:%M" (plist-get entry :time))))
+
+(defun oniwaban-gt--read-history-entry ()
+  "Choose an entry of the history, the most recent first."
+  (unless oniwaban-gt-history
+    (user-error "The oniwaban history is empty"))
+  (let* ((choices (seq-map-indexed (lambda (entry index)
+                                     (cons (oniwaban-gt--history-label index entry) entry))
+                                   oniwaban-gt-history))
+         (choice (completing-read "oniwaban repeat: "
+                                  (lambda (string predicate action)
+                                    (if (eq action 'metadata)
+                                        '(metadata (display-sort-function . identity))
+                                      (complete-with-action action choices string predicate)))
+                                  nil t)))
+    (cdr (assoc choice choices))))
+
+(defun oniwaban-gt--last-cancelled ()
+  "Return the most recent entry of the history that was cancelled or timed out."
+  (or (seq-find (lambda (entry) (memq (plist-get entry :outcome) '(cancelled timeout)))
+                oniwaban-gt-history)
+      (user-error "No cancelled oniwaban command in the history")))
+
+(defun oniwaban-gt-repeat (entry)
+  "Run the command of the history ENTRY again, with the same arguments.
+Interactively, choose ENTRY from `oniwaban-gt-history'; with a prefix
+argument, it is the last command that was cancelled or timed out.  The
+arguments are not asked for again, but the confirmation always is,
+since they may be old.  The command runs in the current buffer.
+
+Whitelisted as (oniwaban-gt-repeat :say (\"repeat\") :confirm nil), it
+can be run by voice too; it asks for confirmation itself, and the
+history records the command it re-runs, not `oniwaban-gt-repeat'."
+  (interactive (list (if current-prefix-arg
+                         (oniwaban-gt--last-cancelled)
+                       (oniwaban-gt--read-history-entry))))
+  (oniwaban-gt--confirm (plist-get entry :command)
+                        (plist-get entry :args)
+                        (plist-get entry :prefix)))
 
 ;;;; Help
 
