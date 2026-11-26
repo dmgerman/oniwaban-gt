@@ -179,6 +179,13 @@ earwig's own editing commands ("okay select last word", "okay scratch
 that") may also work on the text of a prompt; to be checked in the
 proof of concept.
 
+Training wheels (=oniwaban-gt-confirm-bare-commands=, on by default):
+when a piece of dictation in a prompt is exactly a prompt command said
+without "okay" ("next", "pick three"; not "job next"), oniwaban asks
+whether to run it.  yes (or "do it") removes the text and runs the
+command, no keeps it as text, cancel and no answer remove it.  Only
+dictation triggers the question, not typed keys (bead emacs-54f.2.21).
+
 "okay cancel" reaches oniwaban only if earwig does not drop it first, so
 =earwig-cancel-words= is emptied while oniwaban listens.
 
@@ -198,7 +205,15 @@ As built (bead emacs-54f.2.7):
 - "okay pick N" is =C-u N TAB= with =vertico-indexed-mode=: it puts
   candidate N into the input (no vertico internals are used); "okay
   next" then submits it.
-- The timeout is restarted by anything that happens in the prompt.
+- The timeout counts from silence: speech heard by earwig's dictation
+  (its frames without speech since the last speech,
+  =earwig--stream-quiet=), a transcription in progress, and any change
+  in the prompt count as activity (beads emacs-54f.2.14, .2.17).
+- earwig inserts dictation from a timer, outside the command loop, so
+  the completion UI would not see it: after each change in the prompt,
+  oniwaban queues an input event whose command does nothing, after
+  which vertico updates the candidates (bead emacs-54f.2.18).  Queued
+  oniwaban events are dropped when the prompt closes.
 - When the prompt closes, the dictation is stopped; earwig still
   transcribes what was recorded after the last command, normally
   silence.  To watch in the user's test: text arriving in the next
@@ -276,6 +291,13 @@ recording.
 
 Cancelling affects only the oniwaban command.  earwig stays on and waits for
 commands or dictation as before.
+
+When earwig is dictating as oniwaban starts (the user said "okay run
+..." while dictating), oniwaban pauses the dictation only when it has
+to listen itself, for a prompt or a question, and starts it again in
+the selected window once the command is done: run, declined, cancelled
+or timed out.  Commands that need no listening leave the dictation
+alone (bead emacs-54f.2.11).
 
 ** Chains
 
@@ -360,7 +382,8 @@ the text goes, so this needs advice on =earwig--corrections=.
 - oniwaban depends on earwig internals: =earwig--run-step= (advised, to
   end a chain after an oniwaban command), =earwig--toggle-recording= (start
   listening), =earwig--corrections= (corrections per target),
-  =earwig--stream-p= (whether dictation streams), =earwig--record-target=
+  =earwig--stream-p= (whether dictation streams), =earwig--stream-quiet=
+(silence in the dictation), =earwig--record-target=
 (where the text goes), =earwig--record-process=
 and =earwig--record-transcribing-p= (whether earwig is busy), and emptying
   =earwig-cancel-words= while oniwaban listens.  An earwig update may break

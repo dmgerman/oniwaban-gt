@@ -977,10 +977,59 @@ oniwaban is on, listening is counted, and the prompt is closed after."
 
 (ert-deftest oniwaban-gt-test-prompt-activity-restarts-the-timeout ()
   (oniwaban-gt-test-with-prompt
-    (let ((timer (plist-get oniwaban-gt--prompt :timer)))
-      (insert "a")
-      (should-not (eq (plist-get oniwaban-gt--prompt :timer) timer))
-      (should-not (memq timer timer-list)))))
+    (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+    (insert "a")
+    (should (> (plist-get oniwaban-gt--prompt :last-activity) 0))))
+
+(defmacro oniwaban-gt-test-with-stream (recording quiet transcribing &rest body)
+  "Run BODY as if earwig's dictation were RECORDING, QUIET frames after
+the last speech, and TRANSCRIBING."
+  (declare (indent 3))
+  `(let ((earwig--stream-quiet ,quiet))
+     (cl-letf (((symbol-function 'earwig-stream-recording-p) (lambda () ,recording))
+               ((symbol-function 'earwig-stream-transcribing-p) (lambda () ,transcribing)))
+       ,@body)))
+
+(ert-deftest oniwaban-gt-test-prompt-timeout-counts-from-silence ()
+  (oniwaban-gt-test-with-prompt
+    (cl-letf (((symbol-function 'ding) #'ignore))
+      ;; Speaking for longer than the timeout: no timeout
+      (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+      (oniwaban-gt-test-with-stream t 3 nil
+        (oniwaban-gt--prompt-tick))
+      (should-not oniwaban-gt--prompt-timed-out)
+      ;; Transcribing: no timeout
+      (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+      (oniwaban-gt-test-with-stream t 1000 t
+        (oniwaban-gt--prompt-tick))
+      (should-not oniwaban-gt--prompt-timed-out)
+      ;; Silence after the last activity, for the whole timeout
+      (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+      (oniwaban-gt-test-with-stream t 1000 nil
+        (oniwaban-gt--prompt-tick)
+        (should oniwaban-gt--prompt-timed-out)
+        (should (equal unread-command-events '(oniwaban-cancel)))
+        ;; Once: the cancel is not queued again
+        (oniwaban-gt--prompt-tick)
+        (should (equal unread-command-events '(oniwaban-cancel))))
+      (setq oniwaban-gt--prompt-timed-out nil))))
+
+(ert-deftest oniwaban-gt-test-prompt-silence-shorter-than-the-timeout ()
+  (oniwaban-gt-test-with-prompt
+    (oniwaban-gt-test-with-stream t 1000 nil
+      (oniwaban-gt--prompt-tick))
+    (should-not oniwaban-gt--prompt-timed-out)))
+
+(ert-deftest oniwaban-gt-test-prompt-change-updates-the-candidates ()
+  (oniwaban-gt-test-with-prompt
+    (insert "emacs")
+    (insert " org")
+    (should (equal unread-command-events '(oniwaban-refresh)))
+    (should (eq (lookup-key oniwaban-gt-prompt-mode-map [oniwaban-refresh])
+                #'oniwaban-gt--prompt-refresh))
+    (run-hooks 'minibuffer-exit-hook)
+    ;; Queued events are dropped when the prompt closes
+    (should-not unread-command-events)))
 
 (defun oniwaban-gt-test--quit-in-prompt (_x)
   "A command whose prompt times out."
@@ -1002,10 +1051,11 @@ oniwaban is on, listening is counted, and the prompt is closed after."
       (should (oniwaban-gt--single-candidate-p "al"))
       (should-not (oniwaban-gt--single-candidate-p ""))
       (insert "al")
+      (setq unread-command-events nil)
       (oniwaban-gt--prompt-accept-single (current-buffer))
       (should (equal unread-command-events '(oniwaban-next)))
-      (setq unread-command-events nil)
       (erase-buffer)
+      (setq unread-command-events nil)
       (oniwaban-gt--prompt-accept-single (current-buffer))
       (should-not unread-command-events))))
 
@@ -1020,6 +1070,239 @@ oniwaban is on, listening is counted, and the prompt is closed after."
           (oniwaban-gt-commands '((oniwaban-gt-test--recursive :say ("recursive") :confirm nil))))
       (earwig-run-command "run recursive")
       (should (equal oniwaban-gt-test--calls '((recursive nil)))))))
+
+;;;; Pausing and resuming earwig's dictation
+
+(defmacro oniwaban-gt-test-while-dictating (&rest body)
+  "Run BODY as if earwig were dictating when oniwaban starts.
+Binds `stopped' to the number of times the dictation was stopped and
+`resumed' to the number of times it was started again."
+  (declare (indent 0))
+  `(let* ((dictating t)
+          (stopped 0)
+          (resumed 0)
+          (oniwaban-gt--resume nil)
+          (oniwaban-gt--resume-function (lambda () (cl-incf resumed))))
+     (cl-letf (((symbol-function 'earwig-stream-recording-p) (lambda () dictating))
+               ((symbol-function 'earwig-stream-stop)
+                (lambda () (setq dictating nil) (cl-incf stopped))))
+       ,@body)))
+
+(ert-deftest oniwaban-gt-test-dictation-left-alone-without-listening ()
+  (oniwaban-gt-test-with-voice
+    (oniwaban-gt-test-while-dictating
+      (earwig-run-command "run say hello")
+      (should (equal oniwaban-gt-test--calls '((hello t))))
+      (should (= stopped 0))
+      (should (= resumed 0)))))
+
+(ert-deftest oniwaban-gt-test-dictation-paused-for-a-question ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt-test-while-dictating
+      (earwig-run-command "run careful")
+      (should (= stopped 1))
+      (should (= resumed 0))
+      (oniwaban-gt-answer-yes)
+      (should (equal oniwaban-gt-test--calls '((careful))))
+      (should (= resumed 1)))))
+
+(ert-deftest oniwaban-gt-test-dictation-resumed-after-no-and-timeout ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt-test-while-dictating
+      (earwig-run-command "run careful")
+      (oniwaban-gt-answer-no)
+      (should (= resumed 1))))
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt-test-while-dictating
+      (cl-letf (((symbol-function 'ding) #'ignore))
+        (earwig-run-command "run careful")
+        (oniwaban-gt--timeout))
+      (should (= resumed 1)))))
+
+(ert-deftest oniwaban-gt-test-dictation-paused-for-a-prompt ()
+  (oniwaban-gt-test-with-voice
+    (oniwaban-gt-test-while-dictating
+      (earwig-run-command "run greet notes")
+      (should (equal oniwaban-gt-test--calls '((greet "notes"))))
+      (should (= stopped 1))
+      (should (= resumed 1)))))
+
+(ert-deftest oniwaban-gt-test-dictation-resumed-after-a-prompt-and-question ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt-test-while-dictating
+      (earwig-run-command "run replace monday")
+      ;; Paused once for the prompt; the question finds it paused
+      (should (= stopped 1))
+      (should (= resumed 0))
+      (oniwaban-gt-answer-yes)
+      (should (= resumed 1)))))
+
+(ert-deftest oniwaban-gt-test-dictation-not-resumed-when-not-dictating ()
+  (oniwaban-gt-test-with-confirmation
+    (oniwaban-gt-test-while-dictating
+      (setq dictating nil)
+      (earwig-run-command "run careful")
+      (oniwaban-gt-answer-yes)
+      (should (= stopped 0))
+      (should (= resumed 0)))))
+
+(ert-deftest oniwaban-gt-test-dictation-resumed-after-a-cancelled-prompt ()
+  (oniwaban-gt-test-with-voice
+    (oniwaban-gt-test-while-dictating
+      (let ((oniwaban-gt-commands '((oniwaban-gt-test--quit-in-prompt :say ("quit") :confirm nil))))
+        (cl-letf (((symbol-function 'read-string)
+                   (lambda (&rest _)
+                     (with-temp-buffer
+                       (run-hooks 'minibuffer-setup-hook)
+                       (run-hooks 'minibuffer-exit-hook))
+                     (signal 'quit nil))))
+          (defalias 'oniwaban-gt-test--quit-after-prompt
+            (lambda (x) (interactive (list (read-string "X: "))) x))
+          (let ((oniwaban-gt-commands '((oniwaban-gt-test--quit-after-prompt :say ("quit") :confirm nil))))
+            (earwig-run-command "run quit")))
+        (should (= stopped 1))
+        (should (= resumed 1))))))
+
+(ert-deftest oniwaban-gt-test-prompt-speaking-restarts-the-timeout ()
+  (oniwaban-gt-test-with-prompt
+    (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+    ;; As earwig does for the provisional text shown while speaking
+    (earwig-fit-to-context "Emacs dot" (current-buffer) (point))
+    (should (equal (buffer-string) ""))
+    (should (> (plist-get oniwaban-gt--prompt :last-activity) 0))))
+
+(ert-deftest oniwaban-gt-test-help-describes-every-prompt-command ()
+  (should (equal (mapcar #'car oniwaban-gt--prompt-descriptions)
+                 (mapcar #'car oniwaban-gt--prompt-actions))))
+
+(ert-deftest oniwaban-gt-test-help-explains-prompts-and-questions ()
+  (let ((oniwaban-gt-commands '((org-agenda :confirm nil))))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-help)
+          (let ((text (with-current-buffer "*oniwaban help*" (buffer-string))))
+            (should (string-match-p "org agenda\n    org-agenda, runs directly" text))
+            (should (string-match-p "In a prompt" text))
+            (should (string-match-p "okay next +submit the prompt" text))
+            (should (string-match-p "okay pick N +put candidate N" text))
+            (should (string-match-p "Answering a question" text))
+            (should (string-match-p "M-x oniwaban-gt-repeat" text))
+            (should (string-match-p "okay yes" text))))
+      (kill-buffer "*oniwaban help*"))))
+
+(ert-deftest oniwaban-gt-test-stray-prompt-events-do-nothing ()
+  (let ((earwig-extra-commands nil)
+        (oniwaban-gt-commands nil))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-mode 1)
+          (should (eq (lookup-key global-map [oniwaban-refresh]) #'ignore))
+          (should (eq (lookup-key global-map [oniwaban-next]) #'ignore))
+          ;; Inside a prompt, the prompt's keymap wins
+          (with-temp-buffer
+            (oniwaban-gt-prompt-mode 1)
+            (should (eq (key-binding [oniwaban-refresh]) #'oniwaban-gt--prompt-refresh))
+            (should (eq (key-binding [oniwaban-next]) #'oniwaban-gt--prompt-dispatch)))
+          (oniwaban-gt-mode -1)
+          (should-not (lookup-key global-map [oniwaban-refresh])))
+      (oniwaban-gt-mode -1))))
+
+(defmacro oniwaban-gt-test-with-bare-command (text &rest body)
+  "Dictate TEXT into a test prompt as earwig would, then run BODY.
+The question's listening is replaced; the asking timer is run at once."
+  (declare (indent 1))
+  `(oniwaban-gt-test-with-prompt
+     (let ((oniwaban-gt--listen-function #'ignore)
+           (earwig-command-auto-stop nil)
+           (asked nil))
+       (cl-letf (((symbol-function 'run-at-time)
+                  (lambda (_time _repeat function &rest args)
+                    (setq asked (cons function args))
+                    nil)))
+         (insert (earwig-fit-to-context ,text (current-buffer) (point))))
+       (when asked (apply (car asked) (cdr asked)))
+       (unwind-protect (progn ,@body)
+         (oniwaban-gt--end-question)))))
+
+(ert-deftest oniwaban-gt-test-bare-command-asks-and-runs ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "Next."
+      (should (equal (buffer-string) "next"))
+      (should (equal (plist-get oniwaban-gt--pending :prompt)
+                     "\"next\" sounds like a command; run it?"))
+      (setq unread-command-events nil)
+      (oniwaban-gt-answer-yes)
+      (should (equal (buffer-string) ""))
+      (should (memq 'oniwaban-next unread-command-events)))))
+
+(ert-deftest oniwaban-gt-test-bare-command-no-keeps-the-text ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "next"
+      (setq unread-command-events nil)
+      (oniwaban-gt-answer-no)
+      (should (equal (buffer-string) "next"))
+      (should-not (memq 'oniwaban-next unread-command-events)))))
+
+(ert-deftest oniwaban-gt-test-bare-command-with-a-number ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "Pick three."
+      (setq unread-command-events nil)
+      (oniwaban-gt-answer-yes)
+      (should (memq 'oniwaban-pick unread-command-events))
+      (should (equal oniwaban-gt--prompt-arg 3)))))
+
+(ert-deftest oniwaban-gt-test-bare-command-off ()
+  (let ((oniwaban-gt-confirm-bare-commands nil))
+    (oniwaban-gt-test-with-bare-command "next"
+      (should-not oniwaban-gt--pending)
+      (should (equal (buffer-string) "next")))))
+
+(ert-deftest oniwaban-gt-test-bare-command-not-other-text ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "Job search."
+      (should-not oniwaban-gt--pending))))
+
+(ert-deftest oniwaban-gt-test-bare-command-not-typed-keys ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-prompt
+      (setq oniwaban-gt--last-dictation nil)
+      (insert "next")
+      (should-not oniwaban-gt--pending))))
+
+(ert-deftest oniwaban-gt-test-question-in-a-prompt-listens-in-it-again ()
+  (oniwaban-gt-test-with-prompt
+    (let ((oniwaban-gt--resume t))
+      (oniwaban-gt--maybe-resume)
+      (should-not oniwaban-gt--resume)
+      ;; Once when the prompt opened, once now
+      (should (= oniwaban-gt-test--listened 2)))))
+
+(ert-deftest oniwaban-gt-test-prompt-no-timeout-while-a-question-waits ()
+  (oniwaban-gt-test-with-prompt
+    (let ((oniwaban-gt--pending '(:prompt "x")))
+      (setq oniwaban-gt--prompt (plist-put oniwaban-gt--prompt :last-activity 0))
+      (oniwaban-gt-test-with-stream nil 1000 nil
+        (oniwaban-gt--prompt-tick))
+      (should-not oniwaban-gt--prompt-timed-out))))
+
+(ert-deftest oniwaban-gt-test-bare-command-cancel-and-timeout-drop-the-text ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "next"
+      (setq unread-command-events nil)
+      (oniwaban-gt-answer-cancel)
+      (should (equal (buffer-string) ""))
+      (should-not (memq 'oniwaban-next unread-command-events)))
+    (oniwaban-gt-test-with-bare-command "next"
+      (cl-letf (((symbol-function 'ding) #'ignore))
+        (oniwaban-gt--timeout))
+      (should (equal (buffer-string) "")))))
+
+(ert-deftest oniwaban-gt-test-bare-command-do-it-is-yes ()
+  (let ((oniwaban-gt-confirm-bare-commands t))
+    (oniwaban-gt-test-with-bare-command "next"
+      (setq unread-command-events nil)
+      (earwig-run-command "Do it.")
+      (should (memq 'oniwaban-next unread-command-events)))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here
