@@ -474,12 +474,69 @@ behaves as usual."
      (oniwaban-gt--record command args prefix 'failed)
      (signal (car err) (cdr err)))))
 
+(defconst oniwaban-gt--prompting-codes "abBcCDfFGkKMnNsSvxXzZ"
+  "Interactive codes that read their argument with a prompt.")
+
+(defun oniwaban-gt--spec-labels (command)
+  "Return one prompt per argument of the interactive spec of COMMAND.
+Only when the spec is a string whose every code reads one argument
+with a prompt, as \"sReplace: \\nsWith: \"; nil otherwise.  Each
+prompt is returned without its colon and trailing space."
+  (let ((spec (cadr (interactive-form command))))
+    (when (stringp spec)
+      (let ((lines (split-string (replace-regexp-in-string "\\`[*^@]+" "" spec)
+                                 "\n" t)))
+        (when (seq-every-p (lambda (line)
+                             (seq-contains-p oniwaban-gt--prompting-codes (aref line 0)))
+                           lines)
+          (mapcar (lambda (line)
+                    (string-trim-right (substring line 1) "[:[:space:]]+"))
+                  lines))))))
+
+(defun oniwaban-gt--describe (command args)
+  "Return the question to ask before running COMMAND with ARGS.
+With the prompts of COMMAND's interactive spec when there is one per
+argument: \"Run replace-string: Replace: a / With: b?\"; otherwise
+the values: \"Run replace-string: a, b?\"."
+  (let ((values (mapcar (lambda (arg)
+                          (truncate-string-to-width
+                           (if (stringp arg) arg (format "%S" arg)) 60 nil nil "..."))
+                        args))
+        (labels (oniwaban-gt--spec-labels command)))
+    (cond
+     ((null args) (format "Run %s?" command))
+     ((= (length labels) (length args))
+      (format "Run %s: %s?" command
+              (string-join (cl-mapcar (lambda (label value) (format "%s: %s" label value))
+                                      labels values)
+                           " / ")))
+     (t (format "Run %s: %s?" command (string-join values ", "))))))
+
 (defun oniwaban-gt--confirm (command args prefix)
   "Ask whether to run COMMAND with ARGS and the prefix argument PREFIX.
-Not available yet: the command is not run."
-  (oniwaban-gt--message "%s needs confirmation, which is not available yet"
-                        command)
-  (oniwaban-gt--record command args prefix 'cancelled))
+The question shows the arguments.  yes runs COMMAND in the buffer it
+was asked from; no, cancel and the timeout don't.  The outcome goes to
+the history."
+  (let ((buffer (current-buffer)))
+    (oniwaban-gt-ask
+     (oniwaban-gt--describe command args)
+     (lambda (answer)
+       (pcase answer
+         ('yes (with-current-buffer (if (buffer-live-p buffer) buffer (current-buffer))
+                 (oniwaban-gt--run-now command args prefix)))
+         ('no (oniwaban-gt--record command args prefix 'declined)
+              (oniwaban-gt--message "%s not run" command))
+         ('cancel (oniwaban-gt--record command args prefix 'cancelled)
+                  (oniwaban-gt--message "%s cancelled" command))
+         (_ (oniwaban-gt--record command args prefix 'timeout)))))))
+
+(defun oniwaban-gt--needs-region-p (command)
+  "Return non-nil if the region is an argument of COMMAND."
+  (let ((spec (cadr (interactive-form command))))
+    (and (stringp spec)
+         (seq-some (lambda (line) (string-prefix-p "r" line))
+                   (split-string (replace-regexp-in-string "\\`[*^@]+" "" spec)
+                                 "\n" t)))))
 
 (defun oniwaban-gt--invoke (entry input prefix)
   "Run the command of the whitelist ENTRY, reading its arguments first.
@@ -487,8 +544,12 @@ INPUT, if non-nil, is typed into its first prompt; PREFIX is the prefix
 argument.  The command runs at once when ENTRY says :confirm nil;
 otherwise it is run only once confirmed."
   (let ((command (car entry)))
-    (if (not (oniwaban-gt--allowed-p entry))
-        (oniwaban-gt--message "%s is not available in %s" command major-mode)
+    (cond
+     ((not (oniwaban-gt--allowed-p entry))
+      (oniwaban-gt--message "%s is not available in %s" command major-mode))
+     ((and (oniwaban-gt--needs-region-p command) (not (use-region-p)))
+      (oniwaban-gt--message "%s needs a region; select one first" command))
+     (t
       (setq oniwaban-gt--chain-ended t)
       (condition-case nil
           (oniwaban-gt--call command input prefix
@@ -498,7 +559,7 @@ otherwise it is run only once confirmed."
                                  (oniwaban-gt--run-now command args prefix))))
         (quit
          (oniwaban-gt--record command nil prefix 'cancelled)
-         (oniwaban-gt--message "%s cancelled" command))))))
+         (oniwaban-gt--message "%s cancelled" command)))))))
 
 (defun oniwaban-gt-run (text)
   "Run the whitelisted command that TEXT names.

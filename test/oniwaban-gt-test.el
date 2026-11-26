@@ -424,12 +424,6 @@ afterwards."
       (earwig-run-command "run org hello"))
     (should (equal oniwaban-gt-test--calls '((org-hello))))))
 
-(ert-deftest oniwaban-gt-test-run-needing-confirmation-does-not-run-yet ()
-  (oniwaban-gt-test-with-voice
-    (earwig-run-command "run careful")
-    (should-not oniwaban-gt-test--calls)
-    (should (eq (plist-get (car oniwaban-gt-history) :outcome) 'cancelled))))
-
 (ert-deftest oniwaban-gt-test-run-no-command-falls-back ()
   (oniwaban-gt-test-with-voice
     (let ((oniwaban-gt-fallback-to-mx t)
@@ -639,6 +633,115 @@ Restores earwig's settings and drops a question left pending."
       (oniwaban-gt-ask "Run it?" (lambda (_) (setq seen (selected-window))))
       (oniwaban-gt-answer-yes)
       (should (eq seen window)))))
+
+;;;; Confirming after the arguments are gathered
+
+(defun oniwaban-gt-test--replace (from to)
+  "Record a call with FROM and TO."
+  (interactive (list (read-string "Replace: ") (read-string "With: ")))
+  (push (list 'replace from to (current-buffer)) oniwaban-gt-test--calls))
+
+(defun oniwaban-gt-test--in-region (beg end)
+  "Record a call with the region BEG to END."
+  (interactive "r")
+  (push (list 'region beg end) oniwaban-gt-test--calls))
+
+(defmacro oniwaban-gt-test-with-confirmation (&rest body)
+  "Run BODY as `oniwaban-gt-test-with-voice', with listening replaced."
+  (declare (indent 0))
+  `(let ((earwig-cancel-words '("cancel"))
+         (earwig-command-auto-stop nil)
+         (oniwaban-gt--listen-function #'ignore))
+     (oniwaban-gt-test-with-voice
+       (let ((oniwaban-gt-commands
+              (append '((oniwaban-gt-test--replace :say ("replace"))
+                        (oniwaban-gt-test--in-region :say ("in region") :confirm nil))
+                      oniwaban-gt-commands)))
+         (unwind-protect (progn ,@body)
+           (oniwaban-gt--end-question))))))
+
+(defun oniwaban-gt-test--outcomes ()
+  "Return the outcomes in the history, most recent first."
+  (mapcar (lambda (entry) (plist-get entry :outcome)) oniwaban-gt-history))
+
+(ert-deftest oniwaban-gt-test-confirm-yes-runs ()
+  (oniwaban-gt-test-with-confirmation
+    (earwig-run-command "run careful")
+    (should-not oniwaban-gt-test--calls)
+    (should oniwaban-gt--pending)
+    (earwig-run-command "yes")
+    (should (equal oniwaban-gt-test--calls '((careful))))
+    (should (equal (oniwaban-gt-test--outcomes) '(ran)))))
+
+(ert-deftest oniwaban-gt-test-confirm-no-cancel-and-timeout-do-not-run ()
+  (dolist (case '(("no" declined) ("cancel" cancelled)))
+    (oniwaban-gt-test-with-confirmation
+      (earwig-run-command "run careful")
+      (earwig-run-command (car case))
+      (should-not oniwaban-gt-test--calls)
+      (should (equal (oniwaban-gt-test--outcomes) (cdr case)))))
+  (oniwaban-gt-test-with-confirmation
+    (cl-letf (((symbol-function 'ding) #'ignore))
+      (earwig-run-command "run careful")
+      (oniwaban-gt--timeout))
+    (should-not oniwaban-gt-test--calls)
+    (should (equal (oniwaban-gt-test--outcomes) '(timeout)))))
+
+(ert-deftest oniwaban-gt-test-confirm-shows-the-arguments ()
+  (oniwaban-gt-test-with-confirmation
+    (earwig-run-command "run replace Monday")
+    (should (equal (plist-get oniwaban-gt--pending :prompt)
+                   "Run oniwaban-gt-test--replace: monday, ?"))))
+
+(ert-deftest oniwaban-gt-test-confirm-runs-with-the-arguments ()
+  (oniwaban-gt-test-with-confirmation
+    (with-temp-buffer
+      (let ((buffer (current-buffer)))
+        (earwig-run-command "run replace Monday")
+        (with-temp-buffer
+          (earwig-run-command "yes"))
+        (should (equal oniwaban-gt-test--calls `((replace "monday" "" ,buffer))))))
+    (should (equal (plist-get (car oniwaban-gt-history) :args) '("monday" "")))))
+
+(ert-deftest oniwaban-gt-test-describe ()
+  (should (equal (oniwaban-gt--describe 'kill-current-buffer nil)
+                 "Run kill-current-buffer?"))
+  (should (equal (oniwaban-gt--describe 'oniwaban-gt-test--replace '("a" "b"))
+                 "Run oniwaban-gt-test--replace: a, b?"))
+  (should (equal (oniwaban-gt--describe 'oniwaban-gt-test--replace '(1 nil))
+                 "Run oniwaban-gt-test--replace: 1, nil?")))
+
+(defun oniwaban-gt-test--string-spec (from to)
+  "Take FROM and TO with a string spec."
+  (interactive "sReplace: \nsWith: ")
+  (list from to))
+
+(ert-deftest oniwaban-gt-test-describe-with-prompts ()
+  (should (equal (oniwaban-gt--spec-labels 'oniwaban-gt-test--string-spec)
+                 '("Replace" "With")))
+  (should (equal (oniwaban-gt--describe 'oniwaban-gt-test--string-spec '("Monday" "Tuesday"))
+                 "Run oniwaban-gt-test--string-spec: Replace: Monday / With: Tuesday?"))
+  ;; Codes without a prompt: values only
+  (should-not (oniwaban-gt--spec-labels 'oniwaban-gt-test--in-region))
+  (should-not (oniwaban-gt--spec-labels 'oniwaban-gt-test--replace)))
+
+(ert-deftest oniwaban-gt-test-region-needed ()
+  (should (oniwaban-gt--needs-region-p 'oniwaban-gt-test--in-region))
+  (should-not (oniwaban-gt--needs-region-p 'oniwaban-gt-test--string-spec))
+  (oniwaban-gt-test-with-confirmation
+    (with-temp-buffer
+      (insert "some text")
+      (transient-mark-mode 1)
+      (deactivate-mark)
+      (earwig-run-command "run in region")
+      (should-not oniwaban-gt-test--calls)
+      (should (member "oniwaban-gt-test--in-region needs a region; select one first"
+                      (oniwaban-gt-test--log-lines)))
+      (set-mark 1)
+      (goto-char 5)
+      (activate-mark)
+      (earwig-run-command "run in region")
+      (should (equal oniwaban-gt-test--calls '((region 1 5)))))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here
