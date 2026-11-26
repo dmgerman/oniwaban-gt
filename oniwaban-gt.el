@@ -40,12 +40,160 @@
 
 ;;; Code:
 
+(require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
 (require 'earwig)
 
 (defgroup oniwaban-gt nil
   "Run interactive commands by voice through earwig."
   :group 'convenience
   :prefix "oniwaban-gt-")
+
+;;;; The whitelist
+
+(defcustom oniwaban-gt-commands nil
+  "Commands that can be run by voice, with what can be said for them.
+Each entry is (COMMAND . PROPERTIES).  COMMAND is always matched by
+its own name, with spaces for its hyphens: `org-agenda' by \"org
+agenda\".  PROPERTIES is a plist:
+
+  :say ALIASES   other ways to say COMMAND, a list of strings, such as
+                 (\"mail\") for `mu4e'.
+  :confirm FLAG  with nil, COMMAND runs without asking.  Without this
+                 property, COMMAND asks for confirmation first.
+  :modes MODES   major or minor modes COMMAND is limited to.  Without
+                 it, the modes COMMAND declares itself, if any."
+  :type '(repeat (cons (symbol :tag "Command")
+                       (plist :tag "Properties"))))
+
+(defun oniwaban-gt--words (text)
+  "Return TEXT as a list of lowercase words, without punctuation.
+Hyphens separate words, so a command name gives the words said for it."
+  (split-string (downcase (replace-regexp-in-string "[[:punct:]]+" " " text))
+                "[[:space:]]+" t))
+
+(defun oniwaban-gt--phrases (entry)
+  "Return what can be said for the whitelist ENTRY, each a list of words.
+Its command's name first, then its aliases."
+  (seq-remove #'null
+              (mapcar #'oniwaban-gt--words
+                      (cons (symbol-name (car entry))
+                            (plist-get (cdr entry) :say)))))
+
+(defun oniwaban-gt--confirm-p (entry)
+  "Return non-nil if the command of the whitelist ENTRY must be confirmed.
+That is unless ENTRY says :confirm nil."
+  (let ((properties (cdr entry)))
+    (or (not (plist-member properties :confirm))
+        (plist-get properties :confirm))))
+
+(defun oniwaban-gt--modes (entry)
+  "Return the modes the command of the whitelist ENTRY is limited to.
+Those of its :modes property, or else those the command declares."
+  (or (plist-get (cdr entry) :modes)
+      (and (fboundp (car entry)) (command-modes (car entry)))))
+
+(defun oniwaban-gt--allowed-p (entry)
+  "Return non-nil if the command of the whitelist ENTRY is allowed here.
+That is when it is limited to no modes, or the major mode derives from
+one of them, or one of them is a minor mode that is on."
+  (let ((modes (oniwaban-gt--modes entry)))
+    (or (null modes)
+        (provided-mode-derived-p major-mode modes)
+        (seq-some (lambda (mode) (and (boundp mode) (symbol-value mode)))
+                  modes))))
+
+;;;; Matching what was said
+
+(defun oniwaban-gt--prefix-argument (words)
+  "Return (WORDS . PREFIX) with a prefix-argument phrase taken off WORDS.
+\"with prefix\" at the end gives PREFIX (4), as \\[universal-argument];
+\"with argument N\" gives the number N.  Without either, PREFIX is nil
+and WORDS is unchanged."
+  (let ((n (length words)))
+    (cond
+     ((and (>= n 2) (equal (last words 2) '("with" "prefix")))
+      (cons (butlast words 2) '(4)))
+     (t
+      (or (cl-loop for i from (- n 3) downto 0
+                   for number = (and (equal (nth i words) "with")
+                                     (equal (nth (1+ i) words) "argument")
+                                     (earwig-parse-number
+                                      (string-join (nthcdr (+ i 2) words) " ")
+                                      t t))
+                   when number return (cons (seq-take words i) number))
+          (cons words nil))))))
+
+(defun oniwaban-gt--starts-with-p (phrase words)
+  "Return non-nil if the list of words WORDS begins with the list PHRASE."
+  (and phrase (equal phrase (seq-take words (length phrase)))))
+
+(defun oniwaban-gt--match (text commands)
+  "Return the command of the whitelist COMMANDS that TEXT names, or nil.
+TEXT is what was said after \"run\".  The longest name or alias at its
+start wins; for two of the same length, the first in COMMANDS.  The
+value is a plist: :entry the whitelist entry, :command its command,
+:rest the words after the name as a string, or nil, :prefix the prefix
+argument said at the end (see `oniwaban-gt--prefix-argument')."
+  (pcase-let* ((`(,words . ,prefix)
+                (oniwaban-gt--prefix-argument (oniwaban-gt--words text)))
+               (best (car (sort (seq-filter
+                                 (lambda (candidate)
+                                   (oniwaban-gt--starts-with-p (car candidate) words))
+                                 (seq-mapcat (lambda (entry)
+                                               (mapcar (lambda (phrase) (cons phrase entry))
+                                                       (oniwaban-gt--phrases entry)))
+                                             commands))
+                                (lambda (a b) (> (length (car a)) (length (car b))))))))
+    (when best
+      (let ((rest (nthcdr (length (car best)) words)))
+        (list :entry (cdr best)
+              :command (cadr best)
+              :rest (and rest (string-join rest " "))
+              :prefix prefix)))))
+
+;;;; Checking the whitelist
+
+(defun oniwaban-gt--whitelist-problems (commands)
+  "Return a description of each problem in the whitelist COMMANDS.
+A phrase said for two commands, and a phrase that is the start of a
+longer one of another command: the longer one wins, so the shorter
+one can't be followed by the rest of the longer one as its argument."
+  (let ((said (seq-mapcat (lambda (entry)
+                            (mapcar (lambda (phrase) (cons phrase (car entry)))
+                                    (oniwaban-gt--phrases entry)))
+                          commands)))
+    (seq-uniq
+     (seq-mapcat
+      (lambda (a)
+        (seq-keep
+         (lambda (b)
+           (unless (eq (cdr a) (cdr b))
+             (cond
+              ((and (equal (car a) (car b))
+                    (string< (symbol-name (cdr a)) (symbol-name (cdr b))))
+               (format "\"%s\" is said for both %s and %s"
+                       (string-join (car a) " ") (cdr a) (cdr b)))
+              ((and (< (length (car a)) (length (car b)))
+                    (oniwaban-gt--starts-with-p (car a) (car b)))
+               (format "\"%s\" (%s) is the start of \"%s\" (%s)"
+                       (string-join (car a) " ") (cdr a)
+                       (string-join (car b) " ") (cdr b))))))
+         said))
+      said))))
+
+(defun oniwaban-gt-check-whitelist ()
+  "Report the problems in `oniwaban-gt-commands', as warnings.
+Return the list of problems."
+  (interactive)
+  (let ((problems (oniwaban-gt--whitelist-problems oniwaban-gt-commands)))
+    (dolist (problem problems)
+      (display-warning 'oniwaban-gt (concat "Whitelist: " problem)))
+    (when (called-interactively-p 'interactive)
+      (message "VA: the whitelist has %d problem%s"
+               (length problems) (if (= (length problems) 1) "" "s")))
+    problems))
 
 ;;;###autoload
 (define-minor-mode oniwaban-gt-mode
