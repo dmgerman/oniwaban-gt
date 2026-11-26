@@ -195,6 +195,70 @@ Return the list of problems."
                (length problems) (if (= (length problems) 1) "" "s")))
     problems))
 
+;;;; The log
+
+(defcustom oniwaban-gt-debug t
+  "Non-nil to write every VA event to the buffer *VA log*.
+Each command run and its arguments, and VA's messages: refused, not
+understood, timed out, cancelled."
+  :type 'boolean)
+
+(defconst oniwaban-gt-log-buffer "*VA log*"
+  "Name of the buffer VA writes its events to.")
+
+(defun oniwaban-gt-log (format-string &rest args)
+  "Write an event to *VA log*, after the time, if `oniwaban-gt-debug' is on.
+FORMAT-STRING and ARGS are as for `format-message'.  The buffer keeps
+the events of every invocation; it is never cleared."
+  (when oniwaban-gt-debug
+    (with-current-buffer (get-buffer-create oniwaban-gt-log-buffer)
+      (unless (derived-mode-p 'special-mode)
+        (special-mode))
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-max))
+          (insert (format-time-string "%F %T ")
+                  (apply #'format-message format-string args)
+                  "\n"))))))
+
+(defun oniwaban-gt--message (format-string &rest args)
+  "Show a VA message, and write it to *VA log*.
+FORMAT-STRING and ARGS are as for `format-message'."
+  (let ((text (apply #'format-message format-string args)))
+    (oniwaban-gt-log "%s" text)
+    (message "VA: %s" text)))
+
+;;;; The history
+
+(defcustom oniwaban-gt-history-size 100
+  "Number of VA invocations kept in the history; 0 or nil keeps them all."
+  :type '(choice (const :tag "No limit" nil) natnum))
+
+(defvar oniwaban-gt-history nil
+  "VA invocations, the most recent first.
+Each is a plist: :command the command, :args its arguments, :prefix
+the prefix argument, :time when it ended, and :outcome how: `ran',
+`declined', `timeout' or `cancelled'.")
+
+(defun oniwaban-gt--history-limit (history)
+  "Return HISTORY without the entries beyond `oniwaban-gt-history-size'."
+  (if (and oniwaban-gt-history-size (> oniwaban-gt-history-size 0))
+      (seq-take history oniwaban-gt-history-size)
+    history))
+
+(defun oniwaban-gt--record (command args prefix outcome)
+  "Add an invocation of COMMAND to the history, and log it.
+ARGS are its arguments, PREFIX its prefix argument, OUTCOME how it
+ended, as in `oniwaban-gt-history'."
+  (setq oniwaban-gt-history
+        (oniwaban-gt--history-limit
+         (cons (list :command command :args args :prefix prefix
+                     :time (current-time) :outcome outcome)
+               oniwaban-gt-history)))
+  (oniwaban-gt-log "%s %s%s%s" outcome command
+                   (if args (format " %S" args) "")
+                   (if prefix (format " (prefix %S)" prefix) "")))
+
 ;;;###autoload
 (define-minor-mode oniwaban-gt-mode
   "Run whitelisted interactive commands by voice through earwig."

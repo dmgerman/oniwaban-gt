@@ -194,5 +194,97 @@
       (should (equal warnings
                      '("Whitelist: \"agenda\" is said for both org-agenda and org-todo"))))))
 
+;;;; The log
+
+(defmacro oniwaban-gt-test-with-log (&rest body)
+  "Run BODY with an empty *VA log*, killed afterwards."
+  (declare (indent 0))
+  `(progn
+     (when (get-buffer oniwaban-gt-log-buffer)
+       (kill-buffer oniwaban-gt-log-buffer))
+     (unwind-protect (progn ,@body)
+       (when (get-buffer oniwaban-gt-log-buffer)
+         (kill-buffer oniwaban-gt-log-buffer)))))
+
+(defun oniwaban-gt-test--log-lines ()
+  "Return the lines of *VA log* without their times."
+  (if (get-buffer oniwaban-gt-log-buffer)
+      (mapcar (lambda (line) (substring line 20))
+              (split-string (with-current-buffer oniwaban-gt-log-buffer
+                              (buffer-string))
+                            "\n" t))
+    nil))
+
+(ert-deftest oniwaban-gt-test-log-writes-with-the-time ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-debug t))
+      (oniwaban-gt-log "one %s" 1)
+      (should (string-match-p
+               "\\`[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9] [0-9:]\\{8\\} one 1\n\\'"
+               (with-current-buffer oniwaban-gt-log-buffer (buffer-string)))))))
+
+(ert-deftest oniwaban-gt-test-log-keeps-every-event ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-debug t))
+      (oniwaban-gt-log "one")
+      (oniwaban-gt-log "two")
+      (should (equal (oniwaban-gt-test--log-lines) '("one" "two")))
+      (should (with-current-buffer oniwaban-gt-log-buffer buffer-read-only)))))
+
+(ert-deftest oniwaban-gt-test-log-off-without-debug ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-debug nil))
+      (oniwaban-gt-log "one")
+      (should-not (get-buffer oniwaban-gt-log-buffer)))))
+
+(ert-deftest oniwaban-gt-test-message-is-logged ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-debug t))
+      (should (equal (oniwaban-gt--message "no command \"%s\"" "foo")
+                     "VA: no command \"foo\""))
+      (should (equal (oniwaban-gt-test--log-lines) '("no command \"foo\""))))))
+
+;;;; The history
+
+(ert-deftest oniwaban-gt-test-record-adds-most-recent-first ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-history nil)
+          (oniwaban-gt-history-size 100))
+      (oniwaban-gt--record 'org-agenda nil nil 'ran)
+      (oniwaban-gt--record 'replace-string '("a" "b") nil 'declined)
+      (should (equal (mapcar (lambda (entry) (plist-get entry :command))
+                             oniwaban-gt-history)
+                     '(replace-string org-agenda)))
+      (should (equal (plist-get (car oniwaban-gt-history) :args) '("a" "b")))
+      (should (eq (plist-get (car oniwaban-gt-history) :outcome) 'declined))
+      (should (plist-get (car oniwaban-gt-history) :time)))))
+
+(ert-deftest oniwaban-gt-test-record-is-logged ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-history nil)
+          (oniwaban-gt-debug t))
+      (oniwaban-gt--record 'replace-string '("a" "b") '(4) 'timeout)
+      (should (equal (oniwaban-gt-test--log-lines)
+                     '("timeout replace-string (\"a\" \"b\") (prefix (4))"))))))
+
+(ert-deftest oniwaban-gt-test-history-size-limits ()
+  (oniwaban-gt-test-with-log
+    (let ((oniwaban-gt-history nil)
+          (oniwaban-gt-history-size 2))
+      (dotimes (i 5)
+        (oniwaban-gt--record 'ignore (list i) nil 'ran))
+      (should (equal (mapcar (lambda (entry) (plist-get entry :args))
+                             oniwaban-gt-history)
+                     '((4) (3)))))))
+
+(ert-deftest oniwaban-gt-test-history-size-zero-or-nil-is-unlimited ()
+  (oniwaban-gt-test-with-log
+    (dolist (size '(0 nil))
+      (let ((oniwaban-gt-history nil)
+            (oniwaban-gt-history-size size))
+        (dotimes (i 150)
+          (oniwaban-gt--record 'ignore (list i) nil 'ran))
+        (should (= (length oniwaban-gt-history) 150))))))
+
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here
