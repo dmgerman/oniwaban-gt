@@ -283,11 +283,44 @@ punctuation, so \"I said no, yes is wrong\" is no answer at all."
   :type '(alist :key-type (choice (const yes) (const no) (const cancel))
                 :value-type (repeat string)))
 
+(defcustom oniwaban-gt-indicator-texts
+  '((question . " 🥷 ? ")
+    (prompt   . " 🥷 ✍ "))
+  "What earwig's indicator shows while oniwaban listens.
+`question' while it listens for the answer to a question, `prompt'
+while it listens in a prompt.  They replace the microphone that
+`earwig-indicator-mode' shows for a command recording, and need an
+earwig that has `earwig-indicator-texts'; with one that doesn't, the
+indicator is left alone."
+  :type '(alist :key-type (choice (const question) (const prompt))
+                :value-type string))
+
+(defvar earwig-indicator-texts)
+
+(defun oniwaban-gt--indicator (state)
+  "Make earwig's indicator show STATE of `oniwaban-gt-indicator-texts'.
+Return the previous value of `earwig-indicator-texts', to restore with
+`oniwaban-gt--indicator-restore'; nil when earwig has no indicator."
+  (when (boundp 'earwig-indicator-texts)
+    (prog1 earwig-indicator-texts
+      (setq earwig-indicator-texts
+            (cons (cons 'command (alist-get state oniwaban-gt-indicator-texts))
+                  (seq-remove (lambda (entry) (eq (car entry) 'command))
+                              earwig-indicator-texts)))
+      (force-mode-line-update t))))
+
+(defun oniwaban-gt--indicator-restore (texts)
+  "Give `earwig-indicator-texts' back its value TEXTS, if earwig has it."
+  (when (and texts (boundp 'earwig-indicator-texts))
+    (setq earwig-indicator-texts texts)
+    (force-mode-line-update t)))
+
 (defvar oniwaban-gt--pending nil
   "The question waiting for an answer, a plist, or nil.
 :prompt the question, :callback the function the answer goes to,
 :window where it was asked, :timer the timeout, :retries utterances
-heard that were no answer, :saved earwig's settings to restore.")
+heard that were no answer, :saved earwig's settings to restore: its
+cancel words, its command auto-stop and its indicator texts.")
 
 (defvar oniwaban-gt--listen-function #'oniwaban-gt--listen
   "Function that starts listening for the answer to the pending question.
@@ -332,7 +365,8 @@ answer, other voice commands are refused, and keys answer it:
               :callback callback
               :window (selected-window)
               :retries 0
-              :saved (list earwig-cancel-words earwig-command-auto-stop)
+              :saved (list earwig-cancel-words earwig-command-auto-stop
+                           (oniwaban-gt--indicator 'question))
               :timer (run-at-time oniwaban-gt-timeout nil #'oniwaban-gt--timeout)))
   ;; "cancel" must reach the question, not make earwig drop what was said
   (setq earwig-cancel-words nil
@@ -375,9 +409,10 @@ Stops listening and gives earwig back its settings and commands."
       (cancel-timer (plist-get question :timer))
       (when (process-live-p earwig--record-process)
         (earwig-cancel-recording))
-      (pcase-let ((`(,cancel-words ,auto-stop) (plist-get question :saved)))
+      (pcase-let ((`(,cancel-words ,auto-stop ,indicator) (plist-get question :saved)))
         (setq earwig-cancel-words cancel-words
-              earwig-command-auto-stop auto-stop))
+              earwig-command-auto-stop auto-stop)
+        (oniwaban-gt--indicator-restore indicator))
       (setq earwig-extra-commands
             (seq-remove #'oniwaban-gt--question-entry-p earwig-extra-commands)))
     question))

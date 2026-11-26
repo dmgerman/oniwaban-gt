@@ -804,5 +804,35 @@ Restores earwig's settings and drops a question left pending."
       (should (equal (mapcar (lambda (entry) (plist-get entry :command)) oniwaban-gt-history)
                      '(oniwaban-gt-test--greet oniwaban-gt-test--greet))))))
 
+;;;; The indicator
+
+(defvar earwig-indicator-texts)
+
+(ert-deftest oniwaban-gt-test-indicator-while-a-question-waits ()
+  (let ((earwig-indicator-texts '((dictate . " mic pen ") (command . " mic cmd "))))
+    (oniwaban-gt-test-with-question
+      (oniwaban-gt-test--ask)
+      (should (equal (alist-get 'command earwig-indicator-texts)
+                     (alist-get 'question oniwaban-gt-indicator-texts)))
+      (should (equal (alist-get 'dictate earwig-indicator-texts) " mic pen "))
+      (oniwaban-gt-answer-yes)
+      (should (equal earwig-indicator-texts
+                     '((dictate . " mic pen ") (command . " mic cmd ")))))))
+
+(ert-deftest oniwaban-gt-test-indicator-restored-after-a-timeout ()
+  (let ((earwig-indicator-texts '((command . " mic cmd "))))
+    (oniwaban-gt-test-with-question
+      (cl-letf (((symbol-function 'ding) #'ignore))
+        (oniwaban-gt-test--ask)
+        (oniwaban-gt--timeout))
+      (should (equal earwig-indicator-texts '((command . " mic cmd ")))))))
+
+(ert-deftest oniwaban-gt-test-indicator-without-earwig-indicator ()
+  (should-not (boundp 'earwig-indicator-texts))
+  (oniwaban-gt-test-with-question
+    (oniwaban-gt-test--ask)
+    (oniwaban-gt-answer-yes)
+    (should-not (boundp 'earwig-indicator-texts))))
+
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here
