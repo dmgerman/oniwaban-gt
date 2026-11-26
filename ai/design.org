@@ -1,23 +1,22 @@
-#+TITLE: Voice activation (VA): running interactive commands by voice
+#+TITLE: oniwaban-gt: running interactive commands by voice
 #+STARTUP: showall
 
 Design document for the epic emacs-54f.1 "Interactive support
 exploration" (under emacs-54f "Voice support", label =voice=).  The
 discussion is bead emacs-54f.1.1.  Started 2026-11-26.
 
-Status: design, to be confirmed before the proof of concept is written.
-No code yet.  A draft, =dmg-va.org=, was written too early; it is not
-loaded, and this document replaces it.
+Status: confirmed by the user, 2026-11-26; the proof of concept is
+being written (epic emacs-54f.2).
 
-"VA" (voice activated) is the name used for this work; it stays in
-what the user sees (messages start with "VA:", the log is =*VA log*=).
-The package is =oniwaban-gt=, and its functions and variables use the
-prefix =oniwaban-gt-= (see "Where the code lives").
+The package is =oniwaban-gt=; its functions and variables use the
+prefix =oniwaban-gt-=.  What the user sees is named oniwaban too:
+messages start with "oniwaban:", and the log is =*oniwaban log*=
+(earlier drafts called it "VA", for voice activated).
 
 * Goal
 
 Make it possible to run interactive commands by voice, without writing
-one VA function per voice command.  VA is built on earwig
+one oniwaban function per voice command.  oniwaban is built on earwig
 (=modules/earwig=, configured in =dmg-earwig.org=).
 
 * What earwig provides
@@ -54,7 +53,7 @@ one VA function per voice command.  VA is built on earwig
 
 ** Trigger: "okay run NAME"
 
-VA is triggered by "run" followed by a whitelisted name or alias.
+oniwaban is triggered by "run" followed by a whitelisted name or alias.
 While dictating, the user pauses and says "okay run my agenda".  With
 the earwig command key, the user says "run my agenda"; earwig drops an
 "okay" said out of habit.
@@ -64,7 +63,7 @@ earwig itself does not change.  Because the entry is tried before
 earwig's own commands, it also receives earwig's "run command NAME":
 "command NAME" is not a whitelisted name, so it goes to the fallback.
 
-The trigger is explicit: ordinary dictation never reaches VA.
+The trigger is explicit: ordinary dictation never reaches oniwaban.
 
 ** Whitelist, with aliases
 
@@ -89,8 +88,8 @@ also holds the aliases:
   the key is present (=plist-member=), not only its value.
 - =:modes= limits the command to buffers of those modes.  A command
   that declares its modes itself (=(interactive nil org-mode)=) uses
-  those.  Elsewhere VA refuses it with a message.
-- The whitelist is checked when VA is activated: an alias used by two
+  those.  Elsewhere oniwaban refuses it with a message.
+- The whitelist is checked when oniwaban is activated: an alias used by two
   commands, and an alias that is the start of another one, are
   reported.
 
@@ -105,9 +104,9 @@ also holds the aliases:
 
 *** Names that do not match
 
-When the words do not start with a whitelisted name or alias, VA warns
-("VA: no command \"...\"").  With =oniwaban-gt-fallback-to-mx= (default t)
-it then opens VA's own M-x prompt with the words typed in (M-x by
+When the words do not start with a whitelisted name or alias, oniwaban warns
+("oniwaban: no command \"...\"").  With =oniwaban-gt-fallback-to-mx= (default t)
+it then opens oniwaban's own M-x prompt with the words typed in (M-x by
 voice, emacs-54f.1.4); with nil it only warns.
 
 ** Arguments
@@ -126,7 +125,7 @@ voice covers nearly all commands.
   or return to an earlier one.  "okay next" on an empty prompt accepts
   its default.
 - The region (=r=) and point (=d=) come from the buffer: the user selects
-  by voice first ("select last paragraph"), then runs the command.  VA
+  by voice first ("select last paragraph"), then runs the command.  oniwaban
   refuses a command that needs a region when none is active.
 - The type of each argument is known (interactive code, and completion
   category at the prompt), so the spoken text can be converted: spoken
@@ -135,7 +134,7 @@ voice covers nearly all commands.
 
 ** Voice in prompts
 
-When a command run by VA opens a prompt, listening starts without a
+When a command run by oniwaban opens a prompt, listening starts without a
 key.  The prompt follows earwig's dictation model: plain speech is
 text, and "okay" followed by a pause marks a prompt command.  Only the
 wake word marks a command, so an argument may contain any word.
@@ -145,7 +144,7 @@ trailing period makes orderless find nothing) and the text is
 lowercased (=orderless-smart-case= is on, so a capital makes the match
 case-sensitive).
 
-=vertico-indexed-mode= is turned on for VA prompts only, so the
+=vertico-indexed-mode= is turned on for oniwaban prompts only, so the
 candidates show the numbers "okay pick N" refers to.
 
 Voice and keys can be mixed at every step: the prompts are ordinary
@@ -180,8 +179,8 @@ earwig's own editing commands ("okay select last word", "okay scratch
 that") may also work on the text of a prompt; to be checked in the
 proof of concept.
 
-"okay cancel" reaches VA only if earwig does not drop it first, so
-=earwig-cancel-words= is emptied while VA listens.
+"okay cancel" reaches oniwaban only if earwig does not drop it first, so
+=earwig-cancel-words= is emptied while oniwaban listens.
 
 ** Confirmation
 
@@ -190,11 +189,13 @@ arguments are read, and the question shows them: "Run replace-string:
 Monday, Tuesday?".  For a string interactive spec such as
 ="sReplace: \nsWith: "= the prompts are paired with the values.
 
-It is done with a one-time =:around= advice on the command:
+It is done with a one-time =:around= advice on the command.  Commands
+marked =:confirm nil= go through the same advice and run at once, so
+their arguments are in the history too, for re-running:
 
-1. VA adds the advice; it removes itself on its first call, so no other
+1. oniwaban adds the advice; it removes itself on its first call, so no other
    call is affected.
-2. VA runs the command with =call-interactively=.  The advice keeps the
+2. oniwaban runs the command with =call-interactively=.  The advice keeps the
    command's interactive spec, so Emacs reads the arguments as usual,
    with every interactive code.
 3. Emacs calls the advice with the arguments; the command has not run.
@@ -210,7 +211,7 @@ The question is answered by voice or with keys:
 
 - Listening starts without a key; recording stops after a short
   silence once an answer is said (=earwig-command-auto-stop=, about
-  1.5 seconds, set while VA listens).
+  1.5 seconds, set while oniwaban listens).
 - Keys: y (yes), n (no), C-g (cancel).  A key answer stops the
   recording.  Other keys are ignored by the question.
 - Answers: "yes / yeah / yep / do it / confirm", "no / nope",
@@ -226,13 +227,13 @@ message.
 ** Timeout and cancelling
 
 =oniwaban-gt-timeout= (user configurable, 8 seconds by default) applies to
-the confirmation and to VA prompts.  If the user does nothing within
-it, the VA command is cancelled: nothing runs, the recording VA started
+the confirmation and to oniwaban prompts.  If the user does nothing within
+it, the oniwaban command is cancelled: nothing runs, the recording oniwaban started
 stops, and the user is notified (a message, a bell, an entry in
-=*VA log*=).
+=*oniwaban log*=).
 
 For the confirmation, an utterance that is not an answer is reported
-and logged, and VA listens again; a second one cancels the command.  An
+and logged, and oniwaban listens again; a second one cancels the command.  An
 utterance is one recording that contains speech; silence is left to the
 timeout.  There is one timeout for the whole question: the second try
 does not restart it, so background speech cannot keep the question
@@ -242,19 +243,19 @@ This protects against a misfire while the user is away: background
 speech cannot confirm a command, and the microphone is not left
 recording.
 
-Cancelling affects only the VA command.  earwig stays on and waits for
+Cancelling affects only the oniwaban command.  earwig stays on and waits for
 commands or dictation as before.
 
 ** Chains
 
-A VA command always ends an "and then" chain: the steps after it are
+An oniwaban command always ends an "and then" chain: the steps after it are
 refused with a message.
 
 ** History and re-running
 
-VA keeps a history of its invocations: the command, the arguments
-gathered, the time, and how it ended (ran, declined, cancelled by the
-timeout, cancelled with "okay cancel").  Cancelling loses nothing: the
+oniwaban keeps a history of its invocations: the command, the arguments
+gathered, the time, and how it ended (ran, failed with an error,
+declined, cancelled by the timeout, cancelled with "okay cancel").  Cancelling loses nothing: the
 arguments were already gathered.
 
 - =oniwaban-gt-history-size= limits it (the oldest entries are dropped).
@@ -275,21 +276,21 @@ arguments were already gathered.
 ** Help
 
 "help" lists what can be said; earwig's "what can I say" is not used
-for VA.  "run help" lists the whitelist, with the aliases and whether
-each command asks for confirmation; "okay help" in a VA prompt lists
+for oniwaban.  "run help" lists the whitelist, with the aliases and whether
+each command asks for confirmation; "okay help" in an oniwaban prompt lists
 the prompt commands.
 
-** Log: =*VA log*=
+** Log: =*oniwaban log*=
 
-Every VA event is written to =*VA log*=, with the time: each command run
-and its arguments, and VA's messages (refused, not understood, timed
+Every oniwaban event is written to =*oniwaban log*=, with the time: each command run
+and its arguments, and oniwaban's messages (refused, not understood, timed
 out, cancelled).  The buffer is permanent: it keeps every invocation and
 is not cleared.  Logging is controlled by =oniwaban-gt-debug=, on by default.
 
 ** Indicator
 
 earwig's indicator (=earwig-indicator-texts=, at the left of the mode
-line) also shows VA's states, with icons other than the microphone:
+line) also shows oniwaban's states, with icons other than the microphone:
 listening for a confirmation, and listening in a prompt.
 
 ** Corrections for prompts
@@ -310,25 +311,26 @@ the text goes, so this needs advice on =earwig--corrections=.
 
 - Only whitelisted commands run, and they ask for confirmation unless
   marked otherwise.
-- Nothing said by voice changes VA's configuration: the whitelist, the
+- Nothing said by voice changes oniwaban's configuration: the whitelist, the
   corrections and the confirmation flags change only in code or with
   Customize.
 - Questions a command asks while it runs (=kill-buffer= on a modified
   buffer: "Buffer modified; kill anyway?") are answered with keys, not
   by voice: the user keeps full control there.
-- Nested minibuffers are turned off while a VA prompt is open
+- Nested minibuffers are turned off while an oniwaban prompt is open
   (=enable-recursive-minibuffers= nil), which avoids the problems in
   "Later: recursive edits".
 
 ** Implementation constraints accepted
 
-- The pending question and VA's state are global variables (mutation
+- The pending question and oniwaban's state are global variables (mutation
   approved by the user, 2026-11-26): the answer arrives in a later
   command.
-- VA depends on earwig internals: =earwig--toggle-recording= (start
+- oniwaban depends on earwig internals: =earwig--run-step= (advised, to
+  end a chain after an oniwaban command), =earwig--toggle-recording= (start
   listening), =earwig--corrections= (corrections per target),
   =earwig--record-target= (where the text goes), and emptying
-  =earwig-cancel-words= while VA listens.  An earwig update may break
+  =earwig-cancel-words= while oniwaban listens.  An earwig update may break
   them; accepted.
 
 * Where the code lives
@@ -339,11 +341,11 @@ it.
 
 The name: the oniwaban (御庭番) were the shogun's own agents in the Edo
 period, officially gardeners, who reported directly to him and acted
-only on his orders, as VA acts only on the user's commands.
+only on his orders, as oniwaban acts only on the user's commands.
 
 * Testing
 
-Tests cover as much as possible.  Most of VA can be tested without a
+Tests cover as much as possible.  Most of oniwaban can be tested without a
 microphone, by passing text to earwig's command handling
 (=earwig-run-command=) instead of speaking: matching, aliases, prefix
 phrases, confirmation answers, the two-utterance rule, timeouts,
@@ -356,14 +358,14 @@ In the first version:
 - trigger "okay run NAME", whitelist with aliases, =:confirm=, =:modes=,
   whitelist check, matching with the rest as first argument, prefix
   phrases, warning for names that do not match;
-- the fallback to VA's M-x (=oniwaban-gt-fallback-to-mx=), in its simplest
+- the fallback to oniwaban's M-x (=oniwaban-gt-fallback-to-mx=), in its simplest
   form: a =completing-read= over the whitelist with the words typed in;
 - confirmation after the arguments, by voice and keys, with the
   timeout and the two-utterance rule;
 - voice in prompts with the prompt commands, text cleanup, and
-  =vertico-indexed-mode= in VA prompts;
-- chains ended by a VA command;
-- history, =oniwaban-gt-repeat= (with =C-u=), help, =*VA log*=, the
+  =vertico-indexed-mode= in oniwaban prompts;
+- chains ended by an oniwaban command;
+- history, =oniwaban-gt-repeat= (with =C-u=), help, =*oniwaban log*=, the
   indicator;
 - tests.
 
@@ -372,7 +374,7 @@ Later:
 - corrections for prompts (needs the advice on =earwig--corrections=);
 - file names (emacs-54f.1.5);
 - M-x by voice in full (emacs-54f.1.4);
-- adding commands VA ran to =command-history=, and keeping the history
+- adding commands oniwaban ran to =command-history=, and keeping the history
   across sessions (savehist);
 - "okay back" (below);
 - org-roam-node-find by voice (below);
@@ -410,8 +412,8 @@ path), and vertico sorts by history.
 
 * Later: recursive edits
 
-If nested minibuffers are ever allowed in VA prompts: corrections
-follow the target buffer; VA prompt state belongs to the minibuffer
+If nested minibuffers are ever allowed in oniwaban prompts: corrections
+follow the target buffer; oniwaban prompt state belongs to the minibuffer
 depth it was opened at; "okay cancel" aborts only the innermost level;
-entering a recursive edit stops VA's listening, and returning to the
-VA prompt starts it again with a new timeout.
+entering a recursive edit stops oniwaban's listening, and returning to the
+oniwaban prompt starts it again with a new timeout.

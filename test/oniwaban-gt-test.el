@@ -23,13 +23,31 @@
 ;;;; The mode
 
 (ert-deftest oniwaban-gt-test-mode-turns-on-and-off ()
-  (unwind-protect
-      (progn
-        (oniwaban-gt-mode 1)
-        (should oniwaban-gt-mode)
-        (oniwaban-gt-mode -1)
-        (should-not oniwaban-gt-mode))
-    (oniwaban-gt-mode -1)))
+  (let ((earwig-extra-commands '(("keep me" ignore "keep me")))
+        (oniwaban-gt-commands nil))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-mode 1)
+          (should oniwaban-gt-mode)
+          (should (equal (car earwig-extra-commands) oniwaban-gt--earwig-entry))
+          (should (advice-member-p #'oniwaban-gt--around-run-command 'earwig-run-command))
+          (should (advice-member-p #'oniwaban-gt--around-run-step 'earwig--run-step))
+          (oniwaban-gt-mode -1)
+          (should-not oniwaban-gt-mode)
+          (should (equal earwig-extra-commands '(("keep me" ignore "keep me"))))
+          (should-not (advice-member-p #'oniwaban-gt--around-run-command 'earwig-run-command))
+          (should-not (advice-member-p #'oniwaban-gt--around-run-step 'earwig--run-step)))
+      (oniwaban-gt-mode -1))))
+
+(ert-deftest oniwaban-gt-test-mode-checks-the-whitelist ()
+  (let ((earwig-extra-commands nil)
+        (oniwaban-gt-commands '((org-agenda :say ("agenda")) (org-todo :say ("agenda"))))
+        (warnings nil))
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (_type message &rest _) (push message warnings))))
+      (unwind-protect (oniwaban-gt-mode 1)
+        (oniwaban-gt-mode -1)))
+    (should (= (length warnings) 1))))
 
 ;;;; The whitelist
 
@@ -197,7 +215,7 @@
 ;;;; The log
 
 (defmacro oniwaban-gt-test-with-log (&rest body)
-  "Run BODY with an empty *VA log*, killed afterwards."
+  "Run BODY with an empty *oniwaban log*, killed afterwards."
   (declare (indent 0))
   `(progn
      (when (get-buffer oniwaban-gt-log-buffer)
@@ -207,7 +225,7 @@
          (kill-buffer oniwaban-gt-log-buffer)))))
 
 (defun oniwaban-gt-test--log-lines ()
-  "Return the lines of *VA log* without their times."
+  "Return the lines of *oniwaban log* without their times."
   (if (get-buffer oniwaban-gt-log-buffer)
       (mapcar (lambda (line) (substring line 20))
               (split-string (with-current-buffer oniwaban-gt-log-buffer
@@ -241,7 +259,7 @@
   (oniwaban-gt-test-with-log
     (let ((oniwaban-gt-debug t))
       (should (equal (oniwaban-gt--message "no command \"%s\"" "foo")
-                     "VA: no command \"foo\""))
+                     "oniwaban: no command \"foo\""))
       (should (equal (oniwaban-gt-test--log-lines) '("no command \"foo\""))))))
 
 ;;;; The history
@@ -285,6 +303,204 @@
         (dotimes (i 150)
           (oniwaban-gt--record 'ignore (list i) nil 'ran))
         (should (= (length oniwaban-gt-history) 150))))))
+
+;;;; Running commands by voice
+
+(defvar oniwaban-gt-test--calls nil
+  "Calls of the test commands, most recent first.")
+
+(defun oniwaban-gt-test--hello ()
+  "Record a call."
+  (interactive)
+  (push (list 'hello (called-interactively-p 'any)) oniwaban-gt-test--calls))
+
+(defun oniwaban-gt-test--greet (name)
+  "Record a call with NAME.
+It reads NAME with `read-string' called from Lisp, which the tests can
+replace; the \"s\" interactive code reads from C, which they can't."
+  (interactive (list (read-string "Name: ")))
+  (push (list 'greet name) oniwaban-gt-test--calls))
+
+(defun oniwaban-gt-test--show-prefix (arg)
+  "Record a call with the prefix argument ARG."
+  (interactive "P")
+  (push (list 'prefix arg) oniwaban-gt-test--calls))
+
+(defun oniwaban-gt-test--org-hello ()
+  "Record a call; only in Org mode."
+  (interactive nil org-mode)
+  (push (list 'org-hello) oniwaban-gt-test--calls))
+
+(defun oniwaban-gt-test--careful ()
+  "Record a call; asks for confirmation."
+  (interactive)
+  (push (list 'careful) oniwaban-gt-test--calls))
+
+(defconst oniwaban-gt-test-run-commands
+  '((oniwaban-gt-test--hello       :say ("say hello") :confirm nil)
+    (oniwaban-gt-test--greet       :say ("greet") :confirm nil)
+    (oniwaban-gt-test--show-prefix :say ("show prefix") :confirm nil)
+    (oniwaban-gt-test--org-hello   :say ("org hello") :confirm nil)
+    (oniwaban-gt-test--careful     :say ("careful")))
+  "The whitelist of the tests that run commands.")
+
+(defun oniwaban-gt-test--read-from-minibuffer (&rest _)
+  "Stand-in for `read-from-minibuffer' in batch tests.
+Runs `minibuffer-setup-hook' in a temporary buffer, as a minibuffer
+would, and returns the text it leaves there."
+  (with-temp-buffer
+    (run-hooks 'minibuffer-setup-hook)
+    (buffer-string)))
+
+(defmacro oniwaban-gt-test-with-voice (&rest body)
+  "Run BODY with oniwaban on, the test whitelist and an empty history.
+Prompts answer with the text typed into them; *oniwaban log* is killed
+afterwards."
+  (declare (indent 0))
+  `(let ((earwig-extra-commands nil)
+         (oniwaban-gt-commands oniwaban-gt-test-run-commands)
+         (oniwaban-gt-history nil)
+         (oniwaban-gt-test--calls nil))
+     (oniwaban-gt-test-with-log
+       (cl-letf (((symbol-function 'read-from-minibuffer)
+                  #'oniwaban-gt-test--read-from-minibuffer)
+                 ((symbol-function 'read-string)
+                  #'oniwaban-gt-test--read-from-minibuffer))
+         (unwind-protect
+             (progn (oniwaban-gt-mode 1) ,@body)
+           (oniwaban-gt-mode -1))))))
+
+(ert-deftest oniwaban-gt-test-earwig-finds-run ()
+  (oniwaban-gt-test-with-voice
+    (should (equal (earwig-find-command "Run say hello.")
+                   '(oniwaban-gt-run "say hello")))))
+
+(ert-deftest oniwaban-gt-test-run-by-name-and-alias ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run say hello")
+    (earwig-run-command "run oniwaban gt test hello")
+    (should (equal oniwaban-gt-test--calls '((hello t) (hello t))))))
+
+(ert-deftest oniwaban-gt-test-run-records-the-history ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run greet notes")
+    (should (equal (mapcar (lambda (entry)
+                             (list (plist-get entry :command) (plist-get entry :args)
+                                   (plist-get entry :outcome)))
+                           oniwaban-gt-history)
+                   '((oniwaban-gt-test--greet ("notes") ran))))))
+
+(ert-deftest oniwaban-gt-test-run-rest-fills-the-first-prompt ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run greet Budget Report.")
+    (should (equal oniwaban-gt-test--calls '((greet "budget report"))))))
+
+(ert-deftest oniwaban-gt-test-run-with-prefix ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run show prefix with prefix")
+    (earwig-run-command "run show prefix with argument three")
+    (earwig-run-command "run show prefix")
+    (should (equal oniwaban-gt-test--calls '((prefix nil) (prefix 3) (prefix (4)))))))
+
+(ert-deftest oniwaban-gt-test-run-advice-is-removed ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run say hello")
+    (should-not (advice-member-p 'oniwaban-gt--receive-arguments 'oniwaban-gt-test--hello))
+    (call-interactively #'oniwaban-gt-test--hello)
+    (should (= (length oniwaban-gt-test--calls) 2))
+    ;; Called directly, it is not recorded
+    (should (= (length oniwaban-gt-history) 1))))
+
+(ert-deftest oniwaban-gt-test-run-refused-in-another-mode ()
+  (oniwaban-gt-test-with-voice
+    (with-temp-buffer
+      (fundamental-mode)
+      (earwig-run-command "run org hello"))
+    (should-not oniwaban-gt-test--calls)
+    (should (member "oniwaban-gt-test--org-hello is not available in fundamental-mode"
+                    (oniwaban-gt-test--log-lines)))
+    (with-temp-buffer
+      (org-mode)
+      (earwig-run-command "run org hello"))
+    (should (equal oniwaban-gt-test--calls '((org-hello))))))
+
+(ert-deftest oniwaban-gt-test-run-needing-confirmation-does-not-run-yet ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run careful")
+    (should-not oniwaban-gt-test--calls)
+    (should (eq (plist-get (car oniwaban-gt-history) :outcome) 'cancelled))))
+
+(ert-deftest oniwaban-gt-test-run-no-command-falls-back ()
+  (oniwaban-gt-test-with-voice
+    (let ((oniwaban-gt-fallback-to-mx t)
+          (offered nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq offered (list (oniwaban-gt-test--read-from-minibuffer)
+                                       (mapcar #'car collection)))
+                   "say hello")))
+        (earwig-run-command "run say goodbye"))
+      (should (equal (car offered) "say goodbye"))
+      (should (member "say hello" (cadr offered)))
+      (should (equal oniwaban-gt-test--calls '((hello t))))
+      (should (member "no command \"say goodbye\"" (oniwaban-gt-test--log-lines))))))
+
+(ert-deftest oniwaban-gt-test-run-no-command-without-fallback ()
+  (oniwaban-gt-test-with-voice
+    (let ((oniwaban-gt-fallback-to-mx nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) (error "Should not prompt"))))
+        (earwig-run-command "run say goodbye"))
+      (should-not oniwaban-gt-test--calls)
+      (should (member "no command \"say goodbye\"" (oniwaban-gt-test--log-lines))))))
+
+(ert-deftest oniwaban-gt-test-run-ends-the-chain ()
+  (oniwaban-gt-test-with-voice
+    (with-temp-buffer
+      (insert "one\ntwo\n")
+      (set-window-buffer (selected-window) (current-buffer))
+      (goto-char (point-max))
+      (earwig-run-command "run say hello and then go to top")
+      (should (= (point) (point-max))))
+    (should (equal oniwaban-gt-test--calls '((hello t))))
+    (should (member "\"go to top\" not run: an oniwaban command ends the chain"
+                    (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-run-after-other-steps ()
+  (oniwaban-gt-test-with-voice
+    (with-temp-buffer
+      (insert "one\ntwo\n")
+      (set-window-buffer (selected-window) (current-buffer))
+      (goto-char (point-max))
+      (earwig-run-command "go to top and then run say hello")
+      (should (= (point) (point-min))))
+    (should (equal oniwaban-gt-test--calls '((hello t))))))
+
+(ert-deftest oniwaban-gt-test-each-voice-command-starts-a-new-chain ()
+  (oniwaban-gt-test-with-voice
+    (earwig-run-command "run say hello")
+    (earwig-run-command "run say hello")
+    (should (= (length oniwaban-gt-test--calls) 2))))
+
+(ert-deftest oniwaban-gt-test-help ()
+  (oniwaban-gt-test-with-voice
+    (unwind-protect
+        (progn
+          (earwig-run-command "run help")
+          (let ((text (with-current-buffer "*oniwaban help*" (buffer-string))))
+            (should (string-match-p "oniwaban gt test hello | say hello" text))
+            (should (string-match-p "oniwaban-gt-test--careful, asks first" text))
+            (should (string-match-p "oniwaban-gt-test--hello, runs directly" text))
+            (should (string-match-p "only in org-mode" text))))
+      (when (get-buffer "*oniwaban help*")
+        (kill-buffer "*oniwaban help*")))))
+
+(ert-deftest oniwaban-gt-test-mx-runs-the-choice ()
+  (oniwaban-gt-test-with-voice
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _) "greet")))
+      (oniwaban-gt-mx))
+    (should (equal oniwaban-gt-test--calls '((greet ""))))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

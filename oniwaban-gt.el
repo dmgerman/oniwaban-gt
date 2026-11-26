@@ -191,25 +191,26 @@ Return the list of problems."
     (dolist (problem problems)
       (display-warning 'oniwaban-gt (concat "Whitelist: " problem)))
     (when (called-interactively-p 'interactive)
-      (message "VA: the whitelist has %d problem%s"
+      (message "oniwaban: the whitelist has %d problem%s"
                (length problems) (if (= (length problems) 1) "" "s")))
     problems))
 
 ;;;; The log
 
 (defcustom oniwaban-gt-debug t
-  "Non-nil to write every VA event to the buffer *VA log*.
-Each command run and its arguments, and VA's messages: refused, not
+  "Non-nil to write every oniwaban event to the buffer *oniwaban log*.
+Each command run and its arguments, and oniwaban's messages: refused, not
 understood, timed out, cancelled."
   :type 'boolean)
 
-(defconst oniwaban-gt-log-buffer "*VA log*"
-  "Name of the buffer VA writes its events to.")
+(defconst oniwaban-gt-log-buffer "*oniwaban log*"
+  "Name of the buffer oniwaban writes its events to.")
 
 (defun oniwaban-gt-log (format-string &rest args)
-  "Write an event to *VA log*, after the time, if `oniwaban-gt-debug' is on.
-FORMAT-STRING and ARGS are as for `format-message'.  The buffer keeps
-the events of every invocation; it is never cleared."
+  "Write an event to *oniwaban log*, if `oniwaban-gt-debug' is on.
+The event is written after the time.
+FORMAT-STRING and ARGS are as for `format-message'.  The buffer
+keeps the events of every invocation; it is never cleared."
   (when oniwaban-gt-debug
     (with-current-buffer (get-buffer-create oniwaban-gt-log-buffer)
       (unless (derived-mode-p 'special-mode)
@@ -222,20 +223,20 @@ the events of every invocation; it is never cleared."
                   "\n"))))))
 
 (defun oniwaban-gt--message (format-string &rest args)
-  "Show a VA message, and write it to *VA log*.
+  "Show an oniwaban message, and write it to *oniwaban log*.
 FORMAT-STRING and ARGS are as for `format-message'."
   (let ((text (apply #'format-message format-string args)))
     (oniwaban-gt-log "%s" text)
-    (message "VA: %s" text)))
+    (message "oniwaban: %s" text)))
 
 ;;;; The history
 
 (defcustom oniwaban-gt-history-size 100
-  "Number of VA invocations kept in the history; 0 or nil keeps them all."
+  "Number of oniwaban invocations kept in the history; 0 or nil keeps them all."
   :type '(choice (const :tag "No limit" nil) natnum))
 
 (defvar oniwaban-gt-history nil
-  "VA invocations, the most recent first.
+  "Invocations of oniwaban commands, the most recent first.
 Each is a plist: :command the command, :args its arguments, :prefix
 the prefix argument, :time when it ended, and :outcome how: `ran',
 `declined', `timeout' or `cancelled'.")
@@ -259,11 +260,180 @@ ended, as in `oniwaban-gt-history'."
                    (if args (format " %S" args) "")
                    (if prefix (format " (prefix %S)" prefix) "")))
 
+;;;; Running a command
+
+(defcustom oniwaban-gt-fallback-to-mx t
+  "Non-nil to offer the whitelist when what was said names no command.
+oniwaban then opens a prompt over the whitelist, with the words typed
+in; with nil it only says that no command matches."
+  :type 'boolean)
+
+(defvar oniwaban-gt--chain-ended nil
+  "Non-nil once an oniwaban command has run in the current voice command.
+Bound for each voice command by `oniwaban-gt--around-run-command'; the
+steps of an \"and then\" chain after an oniwaban command are refused.")
+
+(defun oniwaban-gt--call (command input prefix receive)
+  "Read the arguments of COMMAND as it does when called interactively.
+INPUT, if non-nil, is typed into its first prompt; PREFIX is the
+prefix argument.  COMMAND does not run: RECEIVE is called with the
+list of its arguments instead, and decides what to do with them.
+This works through an around advice on COMMAND that removes itself
+the first time it is called, so no other call of COMMAND is affected."
+  (let ((name 'oniwaban-gt--receive-arguments))
+    (advice-add command :around
+                (lambda (_function &rest args)
+                  (advice-remove command name)
+                  (funcall receive args))
+                `((name . ,name)))
+    (unwind-protect
+        (let ((current-prefix-arg prefix)
+              (this-command command))
+          (minibuffer-with-setup-hook (lambda () (when input (insert input)))
+            (call-interactively command)))
+      (advice-remove command name))))
+
+(defun oniwaban-gt--run-now (command args prefix)
+  "Run COMMAND with ARGS and the prefix argument PREFIX, and record it.
+COMMAND is called as if interactively, so `called-interactively-p'
+behaves as usual."
+  (condition-case err
+      (prog1 (let ((current-prefix-arg prefix)
+                   (this-command command))
+               (apply #'funcall-interactively command args))
+        (oniwaban-gt--record command args prefix 'ran))
+    (error
+     (oniwaban-gt--record command args prefix 'failed)
+     (signal (car err) (cdr err)))))
+
+(defun oniwaban-gt--confirm (command args prefix)
+  "Ask whether to run COMMAND with ARGS and the prefix argument PREFIX.
+Not available yet: the command is not run."
+  (oniwaban-gt--message "%s needs confirmation, which is not available yet"
+                        command)
+  (oniwaban-gt--record command args prefix 'cancelled))
+
+(defun oniwaban-gt--invoke (entry input prefix)
+  "Run the command of the whitelist ENTRY, reading its arguments first.
+INPUT, if non-nil, is typed into its first prompt; PREFIX is the prefix
+argument.  The command runs at once when ENTRY says :confirm nil;
+otherwise it is run only once confirmed."
+  (let ((command (car entry)))
+    (if (not (oniwaban-gt--allowed-p entry))
+        (oniwaban-gt--message "%s is not available in %s" command major-mode)
+      (setq oniwaban-gt--chain-ended t)
+      (condition-case nil
+          (oniwaban-gt--call command input prefix
+                             (lambda (args)
+                               (if (oniwaban-gt--confirm-p entry)
+                                   (oniwaban-gt--confirm command args prefix)
+                                 (oniwaban-gt--run-now command args prefix))))
+        (quit
+         (oniwaban-gt--record command nil prefix 'cancelled)
+         (oniwaban-gt--message "%s cancelled" command))))))
+
+(defun oniwaban-gt-run (text)
+  "Run the whitelisted command that TEXT names.
+TEXT is what was said after \"run\": a name or an alias, followed by
+the first argument, if any, and \"with prefix\" or \"with argument N\".
+\"help\" shows what can be said.  When TEXT names no command, say so,
+and with `oniwaban-gt-fallback-to-mx' offer the whitelist."
+  (let ((words (oniwaban-gt--words text)))
+    (if (equal words '("help"))
+        (progn (setq oniwaban-gt--chain-ended t)
+               (oniwaban-gt-help))
+      (let ((match (oniwaban-gt--match text oniwaban-gt-commands)))
+        (cond
+         (match
+          (oniwaban-gt--invoke (plist-get match :entry)
+                               (plist-get match :rest)
+                               (plist-get match :prefix)))
+         (t
+          (oniwaban-gt--message "no command \"%s\"" (string-join words " "))
+          (when oniwaban-gt-fallback-to-mx
+            (setq oniwaban-gt--chain-ended t)
+            (oniwaban-gt-mx (string-join words " ")))))))))
+
+(defun oniwaban-gt--choices ()
+  "Return what can be said for each whitelisted command, as (PHRASE . ENTRY)."
+  (seq-mapcat (lambda (entry)
+                (mapcar (lambda (phrase) (cons (string-join phrase " ") entry))
+                        (oniwaban-gt--phrases entry)))
+              oniwaban-gt-commands))
+
+(defun oniwaban-gt-mx (&optional input)
+  "Choose a whitelisted command by what is said for it, and run it.
+INPUT, if non-nil, is typed into the prompt first.  Each choice is
+annotated with its command."
+  (interactive)
+  (let* ((choices (oniwaban-gt--choices))
+         (completion-extra-properties
+          (list :annotation-function
+                (lambda (choice)
+                  (format "  %s" (cadr (assoc choice choices))))))
+         (choice (minibuffer-with-setup-hook (lambda () (when input (insert input)))
+                   (completing-read "oniwaban run: " choices nil t))))
+    (oniwaban-gt--invoke (cdr (assoc choice choices)) nil nil)))
+
+;;;; Help
+
+(defun oniwaban-gt-help ()
+  "Show what can be said to oniwaban, and what each command does."
+  (interactive)
+  (with-help-window "*oniwaban help*"
+    (princ "Say \"okay run\" and one of these while dictating, or \"run\" and one
+of these after earwig's command key.  Words after the name go into the
+command's first prompt; \"with prefix\" or \"with argument N\" at the end
+give it a prefix argument.\n\n")
+    (dolist (entry oniwaban-gt-commands)
+      (princ (format "%s\n    %s, %s%s\n"
+                     (mapconcat (lambda (phrase) (string-join phrase " "))
+                                (oniwaban-gt--phrases entry) " | ")
+                     (car entry)
+                     (if (oniwaban-gt--confirm-p entry) "asks first" "runs directly")
+                     (let ((modes (oniwaban-gt--modes entry)))
+                       (if modes (format ", only in %s" (mapconcat #'symbol-name modes " "))
+                         "")))))
+    (princ "\n\"run help\" shows this list.\n")))
+
+;;;; earwig
+
+(defconst oniwaban-gt--earwig-entry
+  '("run \\(.+\\)" oniwaban-gt-run "run NAME           (oniwaban: a whitelisted command)")
+  "The entry of `earwig-extra-commands' that gives what was said to oniwaban.")
+
+(defun oniwaban-gt--around-run-command (function text)
+  "Call FUNCTION with TEXT, a voice command, starting a new chain.
+Around advice for `earwig-run-command'."
+  (let ((oniwaban-gt--chain-ended nil))
+    (funcall function text)))
+
+(defun oniwaban-gt--around-run-step (function command)
+  "Call FUNCTION with COMMAND, a step of a chain, unless the chain has ended.
+Around advice for `earwig--run-step': an oniwaban command ends the
+chain, and the steps after it are refused."
+  (if oniwaban-gt--chain-ended
+      (oniwaban-gt--message "\"%s\" not run: an oniwaban command ends the chain"
+                            (string-trim (or earwig-raw-command "")))
+    (funcall function command)))
+
 ;;;###autoload
 (define-minor-mode oniwaban-gt-mode
-  "Run whitelisted interactive commands by voice through earwig."
+  "Run whitelisted interactive commands by voice through earwig.
+Saying \"run\" and a command's name or alias runs it, as
+`oniwaban-gt-commands' allows.  Turning the mode on checks the
+whitelist and reports its problems."
   :global t
-  :group 'oniwaban-gt)
+  :group 'oniwaban-gt
+  (if oniwaban-gt-mode
+      (progn
+        (add-to-list 'earwig-extra-commands oniwaban-gt--earwig-entry)
+        (advice-add 'earwig-run-command :around #'oniwaban-gt--around-run-command)
+        (advice-add 'earwig--run-step :around #'oniwaban-gt--around-run-step)
+        (oniwaban-gt-check-whitelist))
+    (setq earwig-extra-commands (delete oniwaban-gt--earwig-entry earwig-extra-commands))
+    (advice-remove 'earwig-run-command #'oniwaban-gt--around-run-command)
+    (advice-remove 'earwig--run-step #'oniwaban-gt--around-run-step)))
 
 (provide 'oniwaban-gt)
 ;;; oniwaban-gt.el ends here
