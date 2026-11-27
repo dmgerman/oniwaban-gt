@@ -430,7 +430,7 @@ afterwards."
 
 (ert-deftest oniwaban-gt-test-run-no-command-falls-back ()
   (oniwaban-gt-test-with-voice
-    (let ((oniwaban-gt-fallback-to-mx t)
+    (let ((oniwaban-gt-fallback-to-execute-command t)
           (offered nil))
       (cl-letf (((symbol-function 'completing-read)
                  (lambda (_prompt collection &rest _)
@@ -445,7 +445,7 @@ afterwards."
 
 (ert-deftest oniwaban-gt-test-run-no-command-without-fallback ()
   (oniwaban-gt-test-with-voice
-    (let ((oniwaban-gt-fallback-to-mx nil))
+    (let ((oniwaban-gt-fallback-to-execute-command nil))
       (cl-letf (((symbol-function 'completing-read)
                  (lambda (&rest _) (error "Should not prompt"))))
         (earwig-run-command "run say goodbye"))
@@ -488,16 +488,16 @@ afterwards."
           (let ((text (with-current-buffer "*oniwaban help*" (buffer-string))))
             (should (string-match-p "oniwaban gt test hello | say hello" text))
             (should (string-match-p "oniwaban-gt-test--careful, asks first" text))
-            (should (string-match-p "oniwaban-gt-test--hello, runs directly" text))
+            (should (string-match-p "oniwaban-gt-test--hello, runs without approval" text))
             (should (string-match-p "only in org-mode" text))))
       (when (get-buffer "*oniwaban help*")
         (kill-buffer "*oniwaban help*")))))
 
-(ert-deftest oniwaban-gt-test-mx-runs-the-choice ()
+(ert-deftest oniwaban-gt-test-execute-command-runs-the-choice ()
   (oniwaban-gt-test-with-voice
     (cl-letf (((symbol-function 'completing-read)
                (lambda (&rest _) "greet")))
-      (oniwaban-gt-mx))
+      (oniwaban-gt-execute-command))
     (should (equal oniwaban-gt-test--calls '((greet ""))))))
 
 ;;;; Asking a question
@@ -1181,7 +1181,7 @@ Binds `stopped' to the number of times the dictation was stopped and
         (progn
           (oniwaban-gt-help)
           (let ((text (with-current-buffer "*oniwaban help*" (buffer-string))))
-            (should (string-match-p "org agenda\n    org-agenda, runs directly" text))
+            (should (string-match-p "org agenda\n    org-agenda, runs without approval" text))
             (should (string-match-p "In a prompt" text))
             (should (string-match-p "okay next +submit the prompt" text))
             (should (string-match-p "okay pick N +put candidate N" text))
@@ -1303,6 +1303,69 @@ The question's listening is replaced; the asking timer is run at once."
       (setq unread-command-events nil)
       (earwig-run-command "Do it.")
       (should (memq 'oniwaban-next unread-command-events)))))
+
+(ert-deftest oniwaban-gt-test-help-g-refreshes ()
+  (let ((oniwaban-gt-commands '((org-agenda :confirm nil))))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-help)
+          (setq oniwaban-gt-commands '((winner-undo :confirm nil)))
+          (with-current-buffer "*oniwaban help*"
+            (should-not (string-match-p "winner undo" (buffer-string)))
+            (revert-buffer)
+            (should (string-match-p "winner undo" (buffer-string)))
+            (should-not (string-match-p "org agenda" (buffer-string)))))
+      (kill-buffer "*oniwaban help*"))))
+
+;;;; Numbers in prompts
+
+(ert-deftest oniwaban-gt-test-spoken-number ()
+  (should (equal (oniwaban-gt--spoken-number "Forty two.") "42"))
+  (should (equal (oniwaban-gt--spoken-number "forty-two") "42"))
+  (should (equal (oniwaban-gt--spoken-number "12") "12"))
+  (should (equal (oniwaban-gt--spoken-number "minus three") "-3"))
+  (should (equal (oniwaban-gt--spoken-number "Negative 7.") "-7"))
+  (should-not (oniwaban-gt--spoken-number "lots"))
+  (should-not (oniwaban-gt--spoken-number "")))
+
+(ert-deftest oniwaban-gt-test-number-prompt-converts-dictation ()
+  (oniwaban-gt-test-with-prompt
+    (setq oniwaban-gt--prompt-number-p t)
+    (should (equal (earwig-fit-to-context "Forty two." (current-buffer) (point)) "42"))
+    (should (equal (earwig-fit-to-context "Lots." (current-buffer) (point)) "lots"))))
+
+(defun oniwaban-gt-test--number (n)
+  "Record the number N."
+  (interactive (list (read-number "Number: ")))
+  (push (list 'number n) oniwaban-gt-test--calls))
+
+(ert-deftest oniwaban-gt-test-number-said-after-the-name ()
+  (oniwaban-gt-test-with-voice
+    (let ((oniwaban-gt-commands '((oniwaban-gt-test--number :say ("number") :confirm nil))))
+      (earwig-run-command "run number forty two")
+      (should (equal oniwaban-gt-test--calls '((number 42)))))))
+
+(ert-deftest oniwaban-gt-test-read-number-advice-follows-the-mode ()
+  (let ((earwig-extra-commands nil)
+        (oniwaban-gt-commands nil))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-mode 1)
+          (should (advice-member-p #'oniwaban-gt--around-read-number 'read-number))
+          (oniwaban-gt-mode -1)
+          (should-not (advice-member-p #'oniwaban-gt--around-read-number 'read-number)))
+      (oniwaban-gt-mode -1))))
+
+(ert-deftest oniwaban-gt-test-prompt-help-keeps-the-window ()
+  (let ((help-window-select t)
+        (window (selected-window)))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-prompt-help)
+          (should (eq (selected-window) window))
+          (should (get-buffer-window "*oniwaban help*")))
+      (delete-other-windows)
+      (kill-buffer "*oniwaban help*"))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

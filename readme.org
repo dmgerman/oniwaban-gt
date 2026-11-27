@@ -25,7 +25,7 @@ it, which make commands with names that are hard to say easy to run
 ("mail" for =mu4e=).
 
 A command asks for confirmation before it runs, unless the whitelist
-marks it as safe to run directly.  The question shows the command's
+lets it run without approval.  The question shows the command's
 arguments, and is answered by voice ("yes", "no", "cancel") or with a
 key (=y=, =n=, =C-g=).  Without an answer, the command is cancelled
 after a few seconds; earwig keeps running.

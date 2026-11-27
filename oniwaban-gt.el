@@ -31,7 +31,7 @@
 ;; (https://github.com/thndrbrrr/earwig).  Saying "okay run NAME" runs
 ;; a command from a whitelist, by its name or one of its aliases.
 ;; Commands ask for confirmation before they run, by voice or with a
-;; key, unless the whitelist marks them as safe to run directly.
+;; key, unless the whitelist lets them run without approval.
 ;;
 ;; earwig is required but is not listed in Package-Requires, because it
 ;; is not in a package archive yet.
@@ -536,7 +536,7 @@ listens in them.")
 (defvar oniwaban-gt--prompt-timed-out nil
   "Non-nil when the last oniwaban prompt was closed by its timeout.")
 
-(defcustom oniwaban-gt-fallback-to-mx t
+(defcustom oniwaban-gt-fallback-to-execute-command t
   "Non-nil to offer the whitelist when what was said names no command.
 oniwaban then opens a prompt over the whitelist, with the words typed
 in; with nil it only says that no command matches."
@@ -649,7 +649,7 @@ the history."
 (defun oniwaban-gt--invoke (entry input prefix)
   "Run the command of the whitelist ENTRY, reading its arguments first.
 INPUT, if non-nil, is typed into its first prompt; PREFIX is the prefix
-argument.  The command runs at once when ENTRY says :confirm nil;
+argument.  The command runs without approval when ENTRY says :confirm nil;
 otherwise it is run only once confirmed."
   (let ((command (car entry)))
     (cond
@@ -680,7 +680,7 @@ otherwise it is run only once confirmed."
 TEXT is what was said after \"run\": a name or an alias, followed by
 the first argument, if any, and \"with prefix\" or \"with argument N\".
 \"help\" shows what can be said.  When TEXT names no command, say so,
-and with `oniwaban-gt-fallback-to-mx' offer the whitelist."
+and with `oniwaban-gt-fallback-to-execute-command' offer the whitelist."
   (let ((words (oniwaban-gt--words text)))
     (if (equal words '("help"))
         (progn (setq oniwaban-gt--chain-ended t)
@@ -693,9 +693,9 @@ and with `oniwaban-gt-fallback-to-mx' offer the whitelist."
                                (plist-get match :prefix)))
          (t
           (oniwaban-gt--message "no command \"%s\"" (string-join words " "))
-          (when oniwaban-gt-fallback-to-mx
+          (when oniwaban-gt-fallback-to-execute-command
             (setq oniwaban-gt--chain-ended t)
-            (oniwaban-gt-mx (string-join words " ")))))))))
+            (oniwaban-gt-execute-command (string-join words " ")))))))))
 
 (defun oniwaban-gt--choices ()
   "Return what can be said for each whitelisted command, as (PHRASE . ENTRY)."
@@ -704,7 +704,7 @@ and with `oniwaban-gt-fallback-to-mx' offer the whitelist."
                         (oniwaban-gt--phrases entry)))
               oniwaban-gt-commands))
 
-(defun oniwaban-gt-mx (&optional input)
+(defun oniwaban-gt-execute-command (&optional input)
   "Choose a whitelisted command by what is said for it, and run it.
 INPUT, if non-nil, is typed into the prompt first.  Each choice is
 annotated with its command."
@@ -722,6 +722,32 @@ annotated with its command."
                    ;; Cancelled in the prompt: nothing else follows
                    (oniwaban-gt--maybe-resume))))
     (oniwaban-gt--invoke (cdr (assoc choice choices)) nil nil)))
+
+;;;; Numbers in prompts
+
+(defvar oniwaban-gt--reading-number nil
+  "Non-nil while `read-number' reads; its prompt is a number prompt.")
+
+(defvar-local oniwaban-gt--prompt-number-p nil
+  "Non-nil in an oniwaban prompt that reads a number.")
+
+(defun oniwaban-gt--around-read-number (function &rest args)
+  "Call FUNCTION with ARGS, marking the prompt it opens as a number prompt.
+Around advice for `read-number', which the interactive code \"n\"
+uses too."
+  (let ((oniwaban-gt--reading-number t))
+    (apply function args)))
+
+(defun oniwaban-gt--spoken-number (text)
+  "Return the number in the spoken TEXT as digits, or nil if there is none.
+\"forty two\" gives \"42\"; \"minus three\" or \"negative three\" gives \"-3\"."
+  (let* ((words (oniwaban-gt--words text))
+         (negative (member (car words) '("minus" "negative")))
+         (number (and words
+                      (earwig-parse-number
+                       (string-join (if negative (cdr words) words) " ") nil t))))
+    (when (numberp number)
+      (number-to-string (if negative (- number) number)))))
 
 ;;;; Voice in prompts
 
@@ -839,6 +865,11 @@ here, is `vertico-insert' with the prefix argument N, which
   (setq unread-command-events
         (append unread-command-events (list 'oniwaban-pick-insert))))
 
+(defun oniwaban-gt--help-refreshable (function)
+  "Make \\<help-mode-map>\\[revert-buffer] in *oniwaban help* call FUNCTION again."
+  (with-current-buffer "*oniwaban help*"
+    (setq help-xref-stack-item (list function))))
+
 (defconst oniwaban-gt--prompt-descriptions
   '((next        "next"        "submit the prompt; after the last one, the confirmation")
     (cancel      "cancel"      "cancel the command, as C-g")
@@ -876,10 +907,16 @@ Arguments are asked in order; there is no going back to an earlier
 one: cancel and run the command again.\n" oniwaban-gt-timeout)))
 
 (defun oniwaban-gt-prompt-help ()
-  "Show the prompt commands of an oniwaban prompt."
+  "Show the prompt commands of an oniwaban prompt.
+The window that was selected, normally the prompt's, stays selected,
+whatever `help-window-select' says.
+\\<help-mode-map>\\[revert-buffer] in the help buffer shows it again."
   (interactive)
-  (with-help-window "*oniwaban help*"
-    (princ (oniwaban-gt--prompt-help-text))))
+  ;; Shown from a prompt: the prompt must stay selected, to go on in it
+  (let ((help-window-select nil))
+    (with-help-window "*oniwaban help*"
+      (princ (oniwaban-gt--prompt-help-text))))
+  (oniwaban-gt--help-refreshable #'oniwaban-gt-prompt-help))
 
 (defun oniwaban-gt--prompt-setup ()
   "Start an oniwaban prompt in this minibuffer, if it is one.
@@ -906,6 +943,7 @@ accepted."
                 :timer (run-at-time 0.5 0.5 #'oniwaban-gt--prompt-tick))
           oniwaban-gt--prompt-timed-out nil
           oniwaban-gt--prompt-buffer-p t
+          oniwaban-gt--prompt-number-p oniwaban-gt--reading-number
           ;; "okay cancel" must reach the prompt, not make earwig drop it
           earwig-cancel-words nil
           earwig-extra-commands (append entries earwig-extra-commands))
@@ -916,6 +954,11 @@ accepted."
     (add-hook 'post-command-hook #'oniwaban-gt--prompt-touch nil t)
     (add-hook 'after-change-functions #'oniwaban-gt--prompt-changed nil t)
     (add-hook 'after-change-functions #'oniwaban-gt--prompt-inserted nil t)
+    (when (and with-input oniwaban-gt--prompt-number-p)
+      (let ((number (oniwaban-gt--spoken-number (minibuffer-contents-no-properties))))
+        (when number
+          (delete-minibuffer-contents)
+          (insert number))))
     (when with-input
       (run-at-time 0 nil #'oniwaban-gt--prompt-accept-single (current-buffer)))
     (oniwaban-gt--pause-dictation)
@@ -1068,7 +1111,8 @@ Gives earwig back its settings and commands.  For `minibuffer-exit-hook'."
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
             (oniwaban-gt-prompt-mode -1)
-            (setq oniwaban-gt--prompt-buffer-p nil)
+            (setq oniwaban-gt--prompt-buffer-p nil
+                  oniwaban-gt--prompt-number-p nil)
             (remove-hook 'minibuffer-exit-hook #'oniwaban-gt--prompt-end t)
             (remove-hook 'post-command-hook #'oniwaban-gt--prompt-touch t)
             (remove-hook 'after-change-functions #'oniwaban-gt--prompt-changed t)
@@ -1106,7 +1150,9 @@ completion matches it best, with a space before it after a word.
 earwig fits the provisional text shown while the user speaks too, so
 this also restarts the prompt's timeout: speaking is activity."
   (if (buffer-local-value 'oniwaban-gt--prompt-buffer-p buffer)
-      (let ((words (string-join (oniwaban-gt--words text) " ")))
+      (let ((words (or (and (buffer-local-value 'oniwaban-gt--prompt-number-p buffer)
+                            (oniwaban-gt--spoken-number text))
+                       (string-join (oniwaban-gt--words text) " "))))
         (oniwaban-gt--prompt-touch)
         (setq oniwaban-gt--last-dictation words)
         (with-current-buffer buffer
@@ -1170,7 +1216,9 @@ history records the command it re-runs, not `oniwaban-gt-repeat'."
 
 
 (defun oniwaban-gt-help ()
-  "Show what can be said to oniwaban, and what each command does."
+  "Show what can be said to oniwaban, and what each command does.
+\\<help-mode-map>\\[revert-buffer] in the help buffer shows it again, with the
+whitelist as it is then."
   (interactive)
   (with-help-window "*oniwaban help*"
     (princ "Say \"okay run\" and one of these while dictating, or \"run\" and one
@@ -1182,7 +1230,7 @@ give it a prefix argument.\n\n")
                      (mapconcat (lambda (phrase) (string-join phrase " "))
                                 (oniwaban-gt--phrases entry) " | ")
                      (car entry)
-                     (if (oniwaban-gt--confirm-p entry) "asks first" "runs directly")
+                     (if (oniwaban-gt--confirm-p entry) "asks first" "runs without approval")
                      (let ((modes (oniwaban-gt--modes entry)))
                        (if modes (format ", only in %s" (mapconcat #'symbol-name modes " "))
                          "")))))
@@ -1196,7 +1244,8 @@ The whole answer must be one of these.  Something else is reported once;
 a second time, or nothing said for %s seconds, cancels the command.
 While dictating, plain \"yes\" is typed in: say \"okay yes\" or press y.
 M-x oniwaban-gt-repeat runs a command again with the same arguments;
-with C-u, the last one cancelled.\n" oniwaban-gt-timeout))))
+with C-u, the last one cancelled.\n" oniwaban-gt-timeout)))
+  (oniwaban-gt--help-refreshable #'oniwaban-gt-help))
 
 ;;;; earwig
 
@@ -1250,13 +1299,15 @@ whitelist and reports its problems."
         (advice-add 'earwig-fit-to-context :around #'oniwaban-gt--around-fit-to-context)
         (add-hook 'minibuffer-setup-hook #'oniwaban-gt--prompt-setup)
         (oniwaban-gt--bind-stray-events #'ignore)
+        (advice-add 'read-number :around #'oniwaban-gt--around-read-number)
         (oniwaban-gt-check-whitelist))
     (setq earwig-extra-commands (delete oniwaban-gt--earwig-entry earwig-extra-commands))
     (advice-remove 'earwig-run-command #'oniwaban-gt--around-run-command)
     (advice-remove 'earwig--run-step #'oniwaban-gt--around-run-step)
     (advice-remove 'earwig-fit-to-context #'oniwaban-gt--around-fit-to-context)
     (remove-hook 'minibuffer-setup-hook #'oniwaban-gt--prompt-setup)
-    (oniwaban-gt--bind-stray-events nil)))
+    (oniwaban-gt--bind-stray-events nil)
+    (advice-remove 'read-number #'oniwaban-gt--around-read-number)))
 
 (provide 'oniwaban-gt)
 ;;; oniwaban-gt.el ends here

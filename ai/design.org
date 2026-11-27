@@ -17,7 +17,7 @@ messages start with "oniwaban:", and the log is =*oniwaban log*=
 
 Make it possible to run interactive commands by voice, without writing
 one oniwaban function per voice command.  oniwaban is built on earwig
-(=modules/earwig=, configured in =dmg-earwig.org=).
+(=modules/earwig=, configured in =dmg-voice-transcription.org=).
 
 * What earwig provides
 
@@ -28,7 +28,7 @@ one oniwaban function per voice command.  oniwaban is built on earwig
   before earwig's own commands.  FUNCTION can be any existing command.
 - "run command NAME" (=earwig-cmd-run-command=): runs any command, or
   opens =M-x= with the words typed in.
-- =earwig-command-auto-stop= (nil in =dmg-earwig.org= now): stops a
+- =earwig-command-auto-stop= (nil in =dmg-voice-transcription.org= now): stops a
   command recording after this many seconds of silence once a complete
   command has been said.
 - =earwig-cancel-words= ("cancel", "never mind"): an utterance ending
@@ -105,7 +105,7 @@ also holds the aliases:
 *** Names that do not match
 
 When the words do not start with a whitelisted name or alias, oniwaban warns
-("oniwaban: no command \"...\"").  With =oniwaban-gt-fallback-to-mx= (default t)
+("oniwaban: no command \"...\"").  With =oniwaban-gt-fallback-to-execute-command= (default t)
 it then opens oniwaban's own M-x prompt with the words typed in (M-x by
 voice, emacs-54f.1.4); with nil it only warns.
 
@@ -131,6 +131,11 @@ voice covers nearly all commands.
   category at the prompt), so the spoken text can be converted: spoken
   numbers become digits (=earwig-parse-number=); buffers and commands
   are matched loosely.  File names: bead emacs-54f.1.5.
+- Numbers, as built (bead emacs-54f.2.24): an around advice on
+  =read-number=, which the interactive code =n= also calls, marks its
+  prompt as a number prompt.  There, dictation and the words said after
+  the command's name are converted to digits; "minus" or "negative"
+  first makes them negative; text that is no number stays as it is.
 
 ** Voice in prompts
 
@@ -227,7 +232,7 @@ Monday, Tuesday?".  For a string interactive spec such as
 ="sReplace: \nsWith: "= the prompts are paired with the values.
 
 It is done with a one-time =:around= advice on the command.  Commands
-marked =:confirm nil= go through the same advice and run at once, so
+marked =:confirm nil= go through the same advice and run without approval, so
 their arguments are in the history too, for re-running:
 
 1. oniwaban adds the advice; it removes itself on its first call, so no other
@@ -414,7 +419,7 @@ In the first version:
 - trigger "okay run NAME", whitelist with aliases, =:confirm=, =:modes=,
   whitelist check, matching with the rest as first argument, prefix
   phrases, warning for names that do not match;
-- the fallback to oniwaban's M-x (=oniwaban-gt-fallback-to-mx=), in its simplest
+- the fallback to oniwaban's M-x (=oniwaban-gt-fallback-to-execute-command=), in its simplest
   form: a =completing-read= over the whitelist with the words typed in;
 - confirmation after the arguments, by voice and keys, with the
   timeout and the two-utterance rule;
