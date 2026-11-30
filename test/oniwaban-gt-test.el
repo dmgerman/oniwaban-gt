@@ -20,6 +20,10 @@
                       (match-string 1))))
              "unknown"))
 
+;; oniwaban runs a voice command from a timer, once earwig is done; the
+;; tests run it at once.
+(setq oniwaban-gt--defer-function #'funcall)
+
 ;;;; The mode
 
 (ert-deftest oniwaban-gt-test-mode-turns-on-and-off ()
@@ -535,7 +539,7 @@ Restores earwig's settings and drops a question left pending."
     (should oniwaban-gt--pending)
     (should (= oniwaban-gt-test--listened 1))
     (should (null earwig-cancel-words))
-    (should (equal earwig-command-auto-stop oniwaban-gt-auto-stop))
+    (should (equal earwig-command-auto-stop (oniwaban-gt--auto-stop)))
     (should (equal (oniwaban-gt-test--log-lines) '("Run it?  Say yes, no or cancel")))))
 
 (ert-deftest oniwaban-gt-test-ask-answers-by-voice ()
@@ -1184,6 +1188,9 @@ Binds `stopped' to the number of times the dictation was stopped and
             (should (string-match-p "org agenda\n    org-agenda, runs without approval" text))
             (should (string-match-p "In a prompt" text))
             (should (string-match-p "okay next +submit the prompt" text))
+            (should (string-match-p "Every prompt:\n  okay next" text))
+            (should (string-match-p "Prompts with a list of candidates.*:\n  okay down" text))
+            (should (string-match-p "File prompts:\n  okay parent" text))
             (should (string-match-p "okay pick N +put candidate N" text))
             (should (string-match-p "Answering a question" text))
             (should (string-match-p "M-x oniwaban-gt-repeat" text))
@@ -1366,6 +1373,153 @@ The question's listening is replaced; the asking timer is run at once."
           (should (get-buffer-window "*oniwaban help*")))
       (delete-other-windows)
       (kill-buffer "*oniwaban help*"))))
+
+(ert-deftest oniwaban-gt-test-run-is-deferred-in-the-same-window ()
+  (oniwaban-gt-test-with-voice
+    (let* ((deferred nil)
+           (oniwaban-gt--defer-function (lambda (function) (setq deferred function))))
+      (with-temp-buffer
+        (let ((buffer (current-buffer)))
+          (earwig-run-command "run say hello and then go to top")
+          ;; Nothing ran yet; the rest of the chain is refused already
+          (should-not oniwaban-gt-test--calls)
+          (should (member "\"go to top\" not run: an oniwaban command ends the chain"
+                          (oniwaban-gt-test--log-lines)))
+          (with-temp-buffer
+            (funcall deferred)))
+        (should (equal oniwaban-gt-test--calls '((hello t))))))))
+
+(ert-deftest oniwaban-gt-test-run-deferred-error-is-reported ()
+  (oniwaban-gt-test-with-voice
+    (let ((oniwaban-gt-commands '((oniwaban-gt-test--fails :say ("fail") :confirm nil))))
+      (defalias 'oniwaban-gt-test--fails (lambda () (interactive) (error "Boom")))
+      (earwig-run-command "run fail")
+      (should (member "\"run fail\" failed: Boom" (oniwaban-gt-test--log-lines))))))
+
+;;;; Listening for one command
+
+(defmacro oniwaban-gt-test-with-voice-command (&rest body)
+  "Run BODY as `oniwaban-gt-test-with-voice', listening replaced by a counter."
+  (declare (indent 0))
+  `(let ((earwig-command-auto-stop nil)
+         (oniwaban-gt-test--listened 0)
+         (oniwaban-gt--voice-listen-function (lambda () (cl-incf oniwaban-gt-test--listened))))
+     (oniwaban-gt-test-with-voice
+       (unwind-protect (progn ,@body)
+         (oniwaban-gt--voice-command-end)))))
+
+(ert-deftest oniwaban-gt-test-voice-command-runs-what-is-said ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (should (= oniwaban-gt-test--listened 1))
+    (should (equal earwig-command-auto-stop (oniwaban-gt--auto-stop)))
+    (earwig-run-command "Greet Budget Report.")
+    (should (equal oniwaban-gt-test--calls '((greet "budget report"))))
+    (should-not oniwaban-gt--voice-command)
+    (should (null earwig-command-auto-stop))
+    (should (equal earwig-extra-commands (list oniwaban-gt--earwig-entry)))))
+
+(ert-deftest oniwaban-gt-test-voice-command-drops-run ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (earwig-run-command "Run say hello.")
+    (should (equal oniwaban-gt-test--calls '((hello t))))))
+
+(ert-deftest oniwaban-gt-test-voice-command-timeout ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (oniwaban-gt--voice-command-timeout)
+    (should-not oniwaban-gt--voice-command)
+    (should (equal earwig-extra-commands (list oniwaban-gt--earwig-entry)))
+    (should (member "no command heard" (oniwaban-gt-test--log-lines)))))
+
+(ert-deftest oniwaban-gt-test-voice-command-only-once ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (should-error (oniwaban-gt-execute-with-voice) :type 'user-error)))
+
+(ert-deftest oniwaban-gt-test-voice-command-timeout-counts-from-silence ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (setq oniwaban-gt--voice-command (plist-put oniwaban-gt--voice-command :last-activity 0))
+    ;; Still transcribing: no timeout
+    (cl-letf (((symbol-function 'earwig--record-transcribing-p) (lambda () t)))
+      (oniwaban-gt--voice-command-tick))
+    (should oniwaban-gt--voice-command)
+    (should (> (plist-get oniwaban-gt--voice-command :last-activity) 0))
+    ;; Silence for the whole timeout
+    (setq oniwaban-gt--voice-command (plist-put oniwaban-gt--voice-command :last-activity 0))
+    (cl-letf (((symbol-function 'earwig--record-transcribing-p) #'ignore)
+              ((symbol-function 'oniwaban-gt--recording-p) #'ignore))
+      (oniwaban-gt--voice-command-tick))
+    (should-not oniwaban-gt--voice-command)))
+
+(ert-deftest oniwaban-gt-test-auto-stop-follows-dictation ()
+  (let ((earwig-stream-pause 1.2))
+    (let ((oniwaban-gt-auto-stop nil))
+      (should (equal (oniwaban-gt--auto-stop) 1.2)))
+    (let ((oniwaban-gt-auto-stop 0.8))
+      (should (equal (oniwaban-gt--auto-stop) 0.8)))))
+
+(ert-deftest oniwaban-gt-test-help-faces ()
+  (let ((oniwaban-gt-commands '((org-agenda :say ("my agenda") :confirm nil)
+                                (kill-current-buffer))))
+    (unwind-protect
+        (progn
+          (oniwaban-gt-help)
+          (with-current-buffer "*oniwaban help*"
+            (cl-flet ((face-at (text)
+                        (goto-char (point-min))
+                        (search-forward text)
+                        (get-text-property (match-beginning 0) 'face)))
+              (should (eq (face-at "my agenda") 'oniwaban-gt-help-said))
+              (should (eq (face-at "runs without approval") 'oniwaban-gt-help-no-approval))
+              (should (eq (face-at "asks first") 'oniwaban-gt-help-asks))
+              (should (eq (face-at "In a prompt") 'oniwaban-gt-help-heading))
+              (should (eq (face-at "okay next") 'oniwaban-gt-help-said))
+              (should (eq (face-at "Every prompt:") 'oniwaban-gt-help-heading)))))
+      (kill-buffer "*oniwaban help*"))))
+
+;;;; Prompts opened by earwig's own voice commands
+
+(defun oniwaban-gt-test--earwig-search (&optional text)
+  "Stand-in for earwig's search: a prompt with TEXT typed in."
+  (minibuffer-with-setup-hook (lambda () (when text (insert text)))
+    (read-from-minibuffer "Search: ")))
+
+(ert-deftest oniwaban-gt-test-earwig-prompt-gets-refreshed ()
+  (oniwaban-gt-test-with-voice
+    (let ((earwig-extra-commands (cons '("find \\(.+\\)" oniwaban-gt-test--earwig-search "find")
+                                       earwig-extra-commands))
+          (timers nil)
+          (queued nil))
+      (cl-letf (((symbol-function 'read-from-minibuffer)
+                 (lambda (&rest _)
+                   (with-temp-buffer
+                     (run-hooks 'minibuffer-setup-hook)
+                     (insert " more")
+                     (setq queued unread-command-events)
+                     (run-hooks 'minibuffer-exit-hook)
+                     (should-not (memq #'oniwaban-gt--earwig-prompt-changed
+                                       after-change-functions))
+                     (buffer-string))))
+                ((symbol-function 'run-at-time)
+                 (lambda (_time _repeat function &rest _) (push function timers))))
+        (earwig-run-command "find budget"))
+      ;; A change queued the refresh; a timer will queue one after the setup
+      (should (equal queued '(oniwaban-refresh)))
+      (should (= (length timers) 1))
+      ;; Not an oniwaban prompt
+      (should-not oniwaban-gt--prompt))))
+
+(ert-deftest oniwaban-gt-test-keyboard-prompt-not-refreshed ()
+  (oniwaban-gt-test-with-voice
+    (let ((unread-command-events nil))
+      (with-temp-buffer
+        (run-hooks 'minibuffer-setup-hook)
+        (insert "x")
+        (should-not unread-command-events)
+        (run-hooks 'minibuffer-exit-hook)))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here

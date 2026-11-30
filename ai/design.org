@@ -184,6 +184,14 @@ earwig's own editing commands ("okay select last word", "okay scratch
 that") may also work on the text of a prompt; to be checked in the
 proof of concept.
 
+earwig calls oniwaban from its transcription callback.  oniwaban runs
+the command from a timer, right after the callback has returned, in the
+same window and buffer: a prompt opened inside the callback would keep
+earwig busy (=earwig--record-transcribing-p= stays true) until it
+closed, so after the command key (=earwig-command=) oniwaban could never
+listen in it (bead emacs-54f.2.26).  The rest of an "and then" chain is
+refused at once.
+
 Training wheels (=oniwaban-gt-confirm-bare-commands=, on by default):
 when a piece of dictation in a prompt is exactly a prompt command said
 without "okay" ("next", "pick three"; not "job next"), oniwaban asks
@@ -277,7 +285,7 @@ message.
 
 ** Timeout and cancelling
 
-=oniwaban-gt-timeout= (user configurable, 8 seconds by default) applies to
+=oniwaban-gt-timeout= (user configurable, 15 seconds by default) applies to
 the confirmation and to oniwaban prompts.  If the user does nothing within
 it, the oniwaban command is cancelled: nothing runs, the recording oniwaban started
 stops, and the user is notified (a message, a bell, an entry in
