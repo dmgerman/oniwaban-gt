@@ -129,13 +129,34 @@ and WORDS is unchanged."
   "Return non-nil if the list of words WORDS begins with the list PHRASE."
   (and phrase (equal phrase (seq-take words (length phrase)))))
 
+(defun oniwaban-gt--word-bounds (text)
+  "Return (START . END) of each word of TEXT, as `oniwaban-gt--words' counts them."
+  (cl-loop for start = 0 then end
+           while (string-match "[^[:punct:][:space:]]+" text start)
+           for end = (match-end 0)
+           collect (cons (match-beginning 0) end)))
+
+(defun oniwaban-gt--said-between (text from to)
+  "Return the part of TEXT from its word FROM to before its word TO, as said.
+Words are counted as `oniwaban-gt--words' counts them, from 0; TO may
+be the number of words.  The text keeps its case and punctuation; only
+the spaces and the commas or semicolons around it are dropped.  nil
+when there is no word between them."
+  (let ((bounds (oniwaban-gt--word-bounds text)))
+    (when (< from (min to (length bounds)))
+      (string-trim (substring text
+                              (if (> from 0) (cdr (nth (1- from) bounds)) 0)
+                              (if (< to (length bounds)) (car (nth to bounds)) (length text)))
+                   "[[:space:],;:]+" "[[:space:],;:]+"))))
+
 (defun oniwaban-gt--match (text commands)
   "Return the command of the whitelist COMMANDS that TEXT names, or nil.
 TEXT is what was said after \"run\".  The longest name or alias at its
 start wins; for two of the same length, the first in COMMANDS.  The
 value is a plist: :entry the whitelist entry, :command its command,
-:rest the words after the name as a string, or nil, :prefix the prefix
-argument said at the end (see `oniwaban-gt--prefix-argument')."
+:rest what was said after the name, with its case and punctuation, or
+nil, :prefix the prefix argument said at the end (see
+`oniwaban-gt--prefix-argument')."
   (pcase-let* ((`(,words . ,prefix)
                 (oniwaban-gt--prefix-argument (oniwaban-gt--words text)))
                (best (car (sort (seq-filter
@@ -147,11 +168,10 @@ argument said at the end (see `oniwaban-gt--prefix-argument')."
                                              commands))
                                 (lambda (a b) (> (length (car a)) (length (car b))))))))
     (when best
-      (let ((rest (nthcdr (length (car best)) words)))
-        (list :entry (cdr best)
-              :command (cadr best)
-              :rest (and rest (string-join rest " "))
-              :prefix prefix)))))
+      (list :entry (cdr best)
+            :command (cadr best)
+            :rest (oniwaban-gt--said-between text (length (car best)) (length words))
+            :prefix prefix))))
 
 ;;;; Checking the whitelist
 
@@ -1100,12 +1120,21 @@ accepted."
                           minibuffer-completion-predicate (length input))))))
 
 (defun oniwaban-gt--prompt-accept-single (buffer)
-  "Accept the only candidate in the oniwaban prompt BUFFER, if there is one."
+  "Submit the oniwaban prompt BUFFER filled with the words said, if it can be.
+A free-text prompt is submitted as it is; a number prompt only when the
+words were converted to a number; a prompt with candidates only when
+the words leave one of them.  Otherwise it stays open, to go on by
+voice."
   (when (and oniwaban-gt--prompt (eq (plist-get oniwaban-gt--prompt :buffer) buffer)
              (buffer-live-p buffer))
     (with-current-buffer buffer
-      (when (oniwaban-gt--single-candidate-p (minibuffer-contents-no-properties))
-        (oniwaban-gt--prompt-queue 'next)))))
+      (let ((input (string-trim (minibuffer-contents-no-properties))))
+        (when (cond
+               (minibuffer-completion-table (oniwaban-gt--single-candidate-p input))
+               (oniwaban-gt--prompt-number-p
+                (string-match-p "\\`-?[0-9]+\\(?:\\.[0-9]+\\)?\\'" input))
+               (t (not (string-empty-p input))))
+          (oniwaban-gt--prompt-queue 'next))))))
 
 (defun oniwaban-gt--prompt-touch (&rest _)
   "Restart the timeout of the open oniwaban prompt: something happened."
@@ -1382,8 +1411,9 @@ timeout counts from when it stopped, `oniwaban-gt-timeout' seconds."
   "Run the command TEXT names, heard by `oniwaban-gt-execute-with-voice'.
 A leading \"run\" is dropped."
   (oniwaban-gt--voice-command-end)
-  (let ((words (oniwaban-gt--words text)))
-    (oniwaban-gt-run (string-join (if (equal (car words) "run") (cdr words) words) " "))))
+  (oniwaban-gt-run (if (equal (car (oniwaban-gt--words text)) "run")
+                       (or (oniwaban-gt--said-between text 1 most-positive-fixnum) "")
+                     text)))
 
 ;;;; Re-running from the history
 

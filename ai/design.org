@@ -116,9 +116,11 @@ Almost every way a command reads its arguments uses the minibuffer
 interactive codes =b=, =f=, =s=, =n=, =x=), so making prompts usable by
 voice covers nearly all commands.
 
-- The rest of the utterance fills the first prompt
-  (=earwig-with-input= does this).  When completion leaves exactly one
-  candidate, it is accepted.
+- The rest of the utterance fills the first prompt, as said (case and
+  punctuation kept, bead emacs-54f.2.38).  A prompt without candidates
+  (free text, a number) is then submitted at once, so a one-argument
+  command runs from one utterance; a prompt with candidates only when
+  one candidate remains (bead emacs-54f.2.39).
 - Each later prompt is answered when it appears, by voice or with keys.
   There is no separator word between arguments.
 - Arguments are read in order: an interactive command cannot skip one

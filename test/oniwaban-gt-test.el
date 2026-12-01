@@ -401,7 +401,7 @@ afterwards."
 (ert-deftest oniwaban-gt-test-run-rest-fills-the-first-prompt ()
   (oniwaban-gt-test-with-voice
     (earwig-run-command "run greet Budget Report.")
-    (should (equal oniwaban-gt-test--calls '((greet "budget report"))))))
+    (should (equal oniwaban-gt-test--calls '((greet "Budget Report"))))))
 
 (ert-deftest oniwaban-gt-test-run-with-prefix ()
   (oniwaban-gt-test-with-voice
@@ -699,7 +699,7 @@ Restores earwig's settings and drops a question left pending."
   (oniwaban-gt-test-with-confirmation
     (earwig-run-command "run replace Monday")
     (should (equal (plist-get oniwaban-gt--pending :prompt)
-                   "Run oniwaban-gt-test--replace: monday, ?"))))
+                   "Run oniwaban-gt-test--replace: Monday, ?"))))
 
 (ert-deftest oniwaban-gt-test-confirm-runs-with-the-arguments ()
   (oniwaban-gt-test-with-confirmation
@@ -708,8 +708,8 @@ Restores earwig's settings and drops a question left pending."
         (earwig-run-command "run replace Monday")
         (with-temp-buffer
           (earwig-run-command "yes"))
-        (should (equal oniwaban-gt-test--calls `((replace "monday" "" ,buffer))))))
-    (should (equal (plist-get (car oniwaban-gt-history) :args) '("monday" "")))))
+        (should (equal oniwaban-gt-test--calls `((replace "Monday" "" ,buffer))))))
+    (should (equal (plist-get (car oniwaban-gt-history) :args) '("Monday" "")))))
 
 (ert-deftest oniwaban-gt-test-describe ()
   (should (equal (oniwaban-gt--describe 'kill-current-buffer nil)
@@ -763,9 +763,9 @@ Restores earwig's settings and drops a question left pending."
                  (car (all-completions "" collection)))))
       (call-interactively #'oniwaban-gt-repeat))
     (should (equal (plist-get oniwaban-gt--pending :prompt)
-                   "Run oniwaban-gt-test--replace: monday, ?"))
+                   "Run oniwaban-gt-test--replace: Monday, ?"))
     (oniwaban-gt-answer-yes)
-    (should (equal (mapcar #'butlast oniwaban-gt-test--calls) '((replace "monday" ""))))
+    (should (equal (mapcar #'butlast oniwaban-gt-test--calls) '((replace "Monday" ""))))
     (should (equal (oniwaban-gt-test--outcomes) '(ran declined)))))
 
 (ert-deftest oniwaban-gt-test-repeat-with-prefix-takes-the-last-cancelled ()
@@ -1414,7 +1414,7 @@ The question's listening is replaced; the asking timer is run at once."
     (should (= oniwaban-gt-test--listened 1))
     (should (equal earwig-command-auto-stop (oniwaban-gt--auto-stop)))
     (earwig-run-command "Greet Budget Report.")
-    (should (equal oniwaban-gt-test--calls '((greet "budget report"))))
+    (should (equal oniwaban-gt-test--calls '((greet "Budget Report"))))
     (should-not oniwaban-gt--voice-command)
     (should (null earwig-command-auto-stop))
     (should (equal earwig-extra-commands (list oniwaban-gt--earwig-entry)))))
@@ -1520,6 +1520,51 @@ The question's listening is replaced; the asking timer is run at once."
         (insert "x")
         (should-not unread-command-events)
         (run-hooks 'minibuffer-exit-hook)))))
+
+(ert-deftest oniwaban-gt-test-match-rest-keeps-case-and-punctuation ()
+  (should (equal (oniwaban-gt-test--match "buffer Call Maria, please.")
+                 '(switch-to-buffer "Call Maria, please." nil)))
+  (should (equal (oniwaban-gt-test--match "Buffer: \"Notes\" today")
+                 '(switch-to-buffer "\"Notes\" today" nil)))
+  (should (equal (oniwaban-gt-test--match "buffer Notes, with prefix")
+                 '(switch-to-buffer "Notes" (4))))
+  (should (equal (oniwaban-gt-test--match "buffer Budget-2026 with argument four")
+                 '(switch-to-buffer "Budget-2026" 4)))
+  (should (equal (oniwaban-gt-test--match "my agenda.") '(org-agenda nil nil))))
+
+(ert-deftest oniwaban-gt-test-said-between ()
+  (should (equal (oniwaban-gt--said-between "Run Say Hello, World." 1 99) "Say Hello, World."))
+  (should (equal (oniwaban-gt--said-between "one two" 2 2) nil))
+  (should (equal (oniwaban-gt--said-between "" 0 0) nil)))
+
+(ert-deftest oniwaban-gt-test-voice-command-keeps-case ()
+  (oniwaban-gt-test-with-voice-command
+    (oniwaban-gt-execute-with-voice)
+    (earwig-run-command "Run greet Call Maria")
+    (should (equal oniwaban-gt-test--calls '((greet "Call Maria"))))))
+
+(ert-deftest oniwaban-gt-test-prompt-free-text-filled-is-submitted ()
+  (oniwaban-gt-test-with-prompt
+    (let ((minibuffer-completion-table nil))
+      (insert "Call Maria")
+      (setq unread-command-events nil)
+      (oniwaban-gt--prompt-accept-single (current-buffer))
+      (should (equal unread-command-events '(oniwaban-next)))
+      (erase-buffer)
+      (setq unread-command-events nil)
+      (oniwaban-gt--prompt-accept-single (current-buffer))
+      (should-not unread-command-events))))
+
+(ert-deftest oniwaban-gt-test-prompt-number-submitted-only-when-converted ()
+  (oniwaban-gt-test-with-prompt
+    (let ((minibuffer-completion-table nil))
+      (setq oniwaban-gt--prompt-number-p t)
+      (dolist (case '(("42" t) ("-3" t) ("2.5" t) ("lots" nil) ("42 apples" nil)))
+        (erase-buffer)
+        (insert (car case))
+        (setq unread-command-events nil)
+        (oniwaban-gt--prompt-accept-single (current-buffer))
+        (should (eq (and (memq 'oniwaban-next unread-command-events) t) (cadr case)))))))
 
 (provide 'oniwaban-gt-test)
 ;;; oniwaban-gt-test.el ends here
